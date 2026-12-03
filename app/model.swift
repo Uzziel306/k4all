@@ -175,6 +175,11 @@ final class Model: ObservableObject {
     @Published var kindleConnected = false
     @Published var kindleName = ""
     @Published var kindleSeen: Date?  // última lectura del Kindle mostrado
+    /// Ya se preguntó al menos una vez si hay Kindle (antes no se sabe y no se dice "no conectado").
+    @Published var kindleChecked = false
+    /// Paso actual mientras se lee la carpeta (nil = no se está leyendo).
+    @Published var folderStep: String?
+    private var readingFolder = false  // para ignorar avisos que lleguen ya terminada la lectura
 
     // Lo planeado y su avance
     @Published var plan: [PlanOp] = []
@@ -223,6 +228,8 @@ final class Model: ObservableObject {
 
     var busy: Bool { applying || activity != nil }
     static let readingKindle = "Leyendo el Kindle…"
+    static let reviewing = "Revisando con el antivirus…"
+    var reviewingFolder: Bool { activity == Self.reviewing }
     /// Se está leyendo el Kindle recién conectado (contenido, portadas, autocuración).
     var readingKindle: Bool { activity == Self.readingKindle }
     var hasPending: Bool { books.contains { $0.verdict == "pendiente" } }
@@ -298,8 +305,9 @@ final class Model: ObservableObject {
             }
             reportUpdateResult()
             await checkRequirements()
-            // La primera vez las firmas del antivirus se bajan solas.
-            if requirements["antivirus"] == "sin-firmas" { await downloadSignatures() }
+            // La primera vez las firmas del antivirus se bajan solas, sin
+            // detener la lectura del Kindle y de la carpeta, que no las necesitan.
+            if requirements["antivirus"] == "sin-firmas" { Task { await downloadSignatures() } }
             await loadFolder()
             await tick()
         }
@@ -323,7 +331,7 @@ final class Model: ObservableObject {
         let signature = Self.folderSignature(folder)
         if signature != lastSignature, !busy {
             lastSignature = signature
-            await refresh(autoReview: true)
+            await refresh(autoReview: true, announce: true)
         }
     }
 
@@ -334,8 +342,9 @@ final class Model: ObservableObject {
         let result = await Engine.run(["conectado"])
         let connected = result.status == 0
         let name = connected ? (result.lines.first.map { String($0.dropFirst("conectado: ".count)) } ?? "") : ""
-        let changed = connected != kindleConnected || (connected && name != kindleName)
+        let changed = connected != kindleConnected || (connected && name != kindleName) || !kindleChecked
         kindleConnected = connected
+        kindleChecked = true
         guard changed, !busy else { return }
         if connected {
             kindleName = name
@@ -360,6 +369,8 @@ final class Model: ObservableObject {
         panel.prompt = "Usar esta carpeta"
         panel.directoryURL = URL(fileURLWithPath: folder)
         guard !busy, panel.runModal() == .OK, let url = panel.url else { return }
+        // Se ve al instante que se está abriendo la carpeta nueva.
+        folderStep = "Abriendo tu carpeta…"
         Task {
             let result = await Engine.run(["carpeta", url.path])
             guard result.status == 0, let chosen = result.lines.first else {
@@ -368,9 +379,11 @@ final class Model: ObservableObject {
             }
             folder = chosen
             status = ""
+            books = []
+            macSelection.removeAll()
             plan.removeAll { if case .send = $0 { return true } else { return false } }
             lastSignature = Self.folderSignature(chosen)
-            await refresh(autoReview: true)
+            await refresh(autoReview: true, announce: true)
         }
     }
 
@@ -393,9 +406,20 @@ final class Model: ObservableObject {
 
     // MARK: Lectura
 
-    /// Lee carpeta y Kindle juntos, más historial y respaldos.
-    func refresh(autoReview: Bool) async {
-        let result = await Engine.run(["catalogo"])
+    /// Lee carpeta y Kindle juntos, más historial y respaldos. Con `announce`
+    /// la carpeta muestra que se está leyendo, con el avance que manda el script.
+    func refresh(autoReview: Bool, announce: Bool = false) async {
+        if announce, folderStep == nil { folderStep = "Leyendo tu carpeta…" }
+        readingFolder = true
+        let result = await Engine.run(["catalogo"]) { [weak self] line in
+            guard line.hasPrefix("Leyendo tu carpeta") else { return }
+            Task { @MainActor in
+                guard let self, self.readingFolder else { return }
+                self.folderStep = line.replacingOccurrences(of: "...", with: "…")
+            }
+        }
+        readingFolder = false
+        folderStep = nil
         guard result.status == 0 else {
             fail(result.lines.last ?? "No pude leer el estado de los libros.")
             return
@@ -550,7 +574,7 @@ final class Model: ObservableObject {
     func review() async {
         guard !busy, ready else { return }
         triedPending = Set(books.filter { $0.verdict == "pendiente" }.map(\.path))
-        activity = "Revisando con el antivirus…"
+        activity = Self.reviewing
         _ = await run(["revisar"])
         activity = nil
         await refresh(autoReview: false)
@@ -759,6 +783,7 @@ final class Model: ObservableObject {
         await loadFolder()
         let result = await Engine.run(["conectado"])
         kindleConnected = result.status == 0
+        kindleChecked = true
         kindleName = result.lines.first.map { String($0.dropFirst("conectado: ".count)) } ?? ""
         await refresh(autoReview: false)
     }

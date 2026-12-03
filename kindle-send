@@ -1319,9 +1319,19 @@ fi
 
 if [ "$mode" = estado ]; then
   stems=""
+  # Avance para la app: cuántos libros no tienen todavía sus datos leídos.
+  pending_meta=0
+  for sha in "${shas[@]}"; do
+    [ -e "$CACHE/${sha:0:16}.meta" ] || pending_meta=$((pending_meta + 1))
+  done
+  read_meta=0
   i=0
   while [ "$i" -lt "${#srcs[@]}" ]; do
     key="${shas[$i]:0:16}"
+    if [ ! -e "$CACHE/$key.meta" ]; then
+      read_meta=$((read_meta + 1))
+      echo "Leyendo tu carpeta ($read_meta de $pending_meta): $(basename "${srcs[$i]}" .epub)..." >&2
+    fi
     sent=""
     stem="$(book_stem "${srcs[$i]}" "$key")"
     stems="$stems$stem

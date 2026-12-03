@@ -401,7 +401,8 @@ struct HeaderBar: View {
                     .fill(model.kindleConnected ? Color.green : Color.secondary.opacity(0.5))
                     .frame(width: 9, height: 9)
                     .shadow(color: model.kindleConnected ? .green.opacity(0.6) : .clear, radius: 3)
-                Text(model.kindleConnected ? model.kindleName : "Kindle no conectado").font(.headline)
+                Text(!model.kindleChecked ? "Buscando Kindle…" : model.kindleConnected ? model.kindleName : "Kindle no conectado")
+                    .font(.headline)
             }
             if model.kindleConnected {
                 Menu {
@@ -478,6 +479,13 @@ struct MacPane: View {
                     .buttonStyle(.bordered)
                     .disabled(model.busy)
             }
+            if let step = model.folderStep, !model.books.isEmpty {
+                PaneLoading(icon: "folder", title: "", step: step, note: "", color: .secondary, full: false)
+            } else if model.reviewingFolder {
+                PaneLoading(
+                    icon: "shield", title: "", step: "Revisando libros nuevos con el antivirus…",
+                    note: "Hasta que pasen no se pueden enviar", color: .orange, full: false)
+            }
             if !model.suggestions.isEmpty, model.plan.isEmpty {
                 SuggestionBanner(count: model.suggestions.count, kindle: model.kindleName) {
                     model.planSend(model.suggestions.map(\.path))
@@ -499,7 +507,12 @@ struct MacPane: View {
     }
 
     @ViewBuilder private var content: some View {
-        if model.books.isEmpty {
+        if model.folder.isEmpty || (model.folderStep != nil && model.books.isEmpty) {
+            PaneLoading(
+                icon: "folder.fill", title: "Leyendo tu carpeta", step: model.folderStep ?? "Abriendo tu carpeta…",
+                note: "La primera vez se leen el título, el autor y la portada de cada libro.",
+                color: .secondary, full: true)
+        } else if model.books.isEmpty {
             EmptyState(
                 icon: "books.vertical", title: "No hay libros .epub en esta carpeta",
                 text: "Arrastra aquí archivos .epub desde Finder; se revisan solos con el antivirus.")
@@ -838,8 +851,15 @@ struct KindlePane: View {
     }
 
     @ViewBuilder private var content: some View {
-        if model.readingKindle && model.kindleBooks.isEmpty {
-            KindleLoading(step: model.status, firstTime: true)
+        if !model.kindleChecked {
+            PaneLoading(
+                icon: "magnifyingglass", title: "Buscando tu Kindle", step: "Revisando los puertos USB…",
+                note: "Si ya está conectado, desbloquéalo.", color: Palette.kindle, full: true)
+        } else if model.readingKindle && model.kindleBooks.isEmpty {
+            PaneLoading(
+                icon: "book.closed.fill", title: "Leyendo tu Kindle", step: model.kindleStep,
+                note: "La primera vez puede tardar un poco: se leen las portadas de tus libros.\nNo desconectes el Kindle.",
+                color: Palette.kindle, full: true)
         } else if model.kindleBooks.isEmpty && incoming.isEmpty {
             EmptyState(
                 icon: model.kindleConnected ? "tray" : "cable.connector",
@@ -850,7 +870,9 @@ struct KindlePane: View {
         } else {
             let stack = VStack(alignment: .leading, spacing: 0) {
                 if model.readingKindle {
-                    KindleLoading(step: model.status, firstTime: false)
+                    PaneLoading(
+                        icon: "book.closed.fill", title: "", step: model.kindleStep, note: "No desconectes el Kindle",
+                        color: Palette.kindle, full: false)
                 }
                 SectionTitle(
                     icon: "person.crop.circle", title: "Tuyos", count: model.ownKindleBooks.count,
@@ -908,55 +930,64 @@ struct KindlePane: View {
     }
 }
 
-/// Lo que se ve mientras se lee el Kindle: el paso actual y que no lo desconecten.
-/// Sin libros en pantalla ocupa el panel; si ya hay, es una franja arriba.
-struct KindleLoading: View {
+/// Indicador de que un panel está trabajando: el paso actual y un aviso.
+/// Sin contenido en pantalla ocupa el panel; si ya hay, es una franja arriba.
+struct PaneLoading: View {
+    let icon: String
+    let title: String
     let step: String
-    let firstTime: Bool
+    let note: String
+    let color: Color
+    let full: Bool
     @State private var pulse = false
 
-    private var stepText: String {
-        let s = step.trimmingCharacters(in: .whitespaces)
-        return s.isEmpty || s.hasPrefix("Kindle:") ? "Conectando con el Kindle…" : s
-    }
-
     var body: some View {
-        if firstTime {
+        if full {
             VStack(spacing: 14) {
                 ZStack {
-                    Circle().fill(Palette.kindle.opacity(0.12)).frame(width: 96, height: 96)
+                    Circle().fill(color.opacity(0.12)).frame(width: 96, height: 96)
                         .scaleEffect(pulse ? 1.12 : 0.92)
-                    Image(systemName: "book.closed.fill").font(.system(size: 38)).foregroundStyle(Palette.kindle)
+                    Image(systemName: icon).font(.system(size: 38)).foregroundStyle(color)
                 }
                 .onAppear {
                     withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) { pulse = true }
                 }
-                Text("Leyendo tu Kindle").font(.title3.weight(.semibold))
+                Text(title).font(.title3.weight(.semibold))
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text(stepText).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                    Text(step).font(.callout).foregroundStyle(.secondary).lineLimit(2)
                         .multilineTextAlignment(.center)
-                        .animation(.easeInOut(duration: 0.2), value: stepText)
+                        .animation(.easeInOut(duration: 0.2), value: step)
                 }
-                Text("La primera vez puede tardar un poco: se leen las portadas de tus libros.\nNo desconectes el Kindle.")
-                    .font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+                if !note.isEmpty {
+                    Text(note).font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+                }
             }
             .padding(30)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .transition(.opacity)
         } else {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
-                Text(stepText).font(.callout).lineLimit(1)
+                Text(step).font(.callout).lineLimit(1)
                 Spacer()
-                Text("No desconectes el Kindle").font(.caption).foregroundStyle(.secondary)
+                if !note.isEmpty { Text(note).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
-            .background(Palette.kindle.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+            .background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
             .padding(.horizontal, 16)
-            .padding(.top, 10)
+            .padding(.top, 8)
             .transition(.move(edge: .top).combined(with: .opacity))
         }
+    }
+}
+
+extension Model {
+    /// Paso que se muestra al leer el Kindle (el script dice "Kindle: …" al empezar).
+    var kindleStep: String {
+        let s = status.trimmingCharacters(in: .whitespaces)
+        return s.isEmpty || s.hasPrefix("Kindle:") ? "Conectando con el Kindle…" : s
     }
 }
 
