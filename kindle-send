@@ -219,6 +219,51 @@ fetch_amazon_covers() {
   rm -f "$cmds"
 }
 
+# Datos y portada de los libros propios del Kindle que la app no conoce (por
+# ejemplo, enviados desde otra Mac o antes de instalar): se copia cada uno un
+# momento, se leen título, autor, año y portada, y se borra la copia. Queda en
+# $CACHE/kindle-meta/<nombre sin extensión>.meta y .jpg; solo se hace una vez.
+fetch_own_meta() {
+  local id="$1" vol="$2" dir="$CACHE/kindle-meta" tmp name stem f cmds want=0 out
+  mkdir -p "$dir"
+  tmp="$(mktemp -d "$CACHE/copia.XXXXXX")"
+  cmds="$tmp/cmds"
+  echo "cd documents" >"$cmds"
+  while IFS="$(printf '\t')" read -r name _ origin; do
+    [ "$origin" = propio ] || continue
+    stem="${name%.*}"
+    [ -e "$dir/$stem.meta" ] && continue
+    # Los que ya tienen ficha por un libro de la carpeta no hace falta leerlos.
+    awk -v s="$stem" 'FNR == 4 && $0 == s { found = 1; exit } END { exit !found }' "$CACHE"/*.meta 2>/dev/null && continue
+    if [ -n "$vol" ]; then
+      cp -X "$vol/documents/$name" "$tmp/$name" 2>/dev/null || continue
+    else
+      [ "$name" = "${name// /}" ] || continue
+      echo "get $name $tmp/$name" >>"$cmds"
+    fi
+    want=1
+  done <"$(listing_file "$id")"
+  if [ "$want" -eq 1 ] && [ -z "$vol" ]; then
+    aft-mtp-cli -d Kindle -b -f "$cmds" >/dev/null 2>&1 || true
+  fi
+  for f in "$tmp"/*; do
+    [ -f "$f" ] && [ "$f" != "$cmds" ] || continue
+    stem="$(basename "$f")"
+    stem="${stem%.*}"
+    out="$(ebook-meta "$f" --get-cover "$tmp/portada.jpg" 2>/dev/null || true)"
+    {
+      printf '%s\n' "$out" | sed -n 's/^Title *: *//p' | sed -n 1p
+      printf '%s\n' "$out" | sed -n 's/^Author(s) *: *//p' | sed -n 1p | sed 's/ *\[.*$//'
+      printf '%s\n' "$(printf '%s\n' "$out" | sed -n 's/^Published *: *//p' | grep -Eo '(1[5-9]|20)[0-9]{2}' | sed -n 1p || true)"
+    } | tr '\t' ' ' >"$dir/$stem.meta"
+    if [ -s "$tmp/portada.jpg" ]; then
+      sips -Z 360 -s format jpeg "$tmp/portada.jpg" --out "$dir/$stem.jpg" >/dev/null 2>&1 || true
+    fi
+    rm -f "$tmp/portada.jpg"
+  done
+  rm -rf "$tmp"
+}
+
 # Lee el contenido del Kindle conectado y lo guarda. Falla (sin tocar la
 # lectura anterior) si el Kindle no abre sesión MTP ni está montado. La salida
 # completa de lsext-r queda en lectura.log para ubicar las carpetas .sdr; en la
@@ -229,6 +274,7 @@ read_kindle() {
   if [ -n "$vol" ]; then
     volume_listing "$vol" | save_listing "$id"
     fetch_amazon_covers "$id" "$vol" ""
+    fetch_own_meta "$id" "$vol"
     return 0
   fi
   cmds="$(mktemp "$CACHE/cmds.XXXXXX")"
@@ -239,6 +285,7 @@ read_kindle() {
   mv "$log.tmp" "$log"
   parse_lsext "$log" | save_listing "$id"
   fetch_amazon_covers "$id" "" "$log"
+  fetch_own_meta "$id" ""
 }
 
 # Imprime el renglón (nombre, bytes, origen) con que un libro propio está en el
@@ -355,7 +402,7 @@ remove_books() {
         meta="$(ebook-meta "$dir/$n" --get-cover "$dir/portada-grande.jpg" 2>/dev/null || true)"
         meta="$(printf '%s\n' "$meta" | sed -n 's/^Title *: *//p' | sed -n 1p)
 $(printf '%s\n' "$meta" | sed -n 's/^Author(s) *: *//p' | sed -n 1p | sed 's/ *\[.*$//')
-$(printf '%s\n' "$meta" | sed -n 's/^Published *: *//p' | grep -Eo '[0-9]{4}' | sed -n 1p || true)"
+$(printf '%s\n' "$meta" | sed -n 's/^Published *: *//p' | grep -Eo '(1[5-9]|20)[0-9]{2}' | sed -n 1p || true)"
         if [ -s "$dir/portada-grande.jpg" ]; then
           sips -Z 360 -s format jpeg "$dir/portada-grande.jpg" --out "$dir/portada.jpg" >/dev/null 2>&1 || true
         fi
@@ -529,6 +576,12 @@ print_kindle_catalog() {
         author="$(sed -n 2p "$CACHE/$key.meta")"
         year="$(sed -n 3p "$CACHE/$key.meta")"
         [ -s "$CACHE/$key.portada.jpg" ] && cover="$CACHE/$key.portada.jpg"
+      elif [ -e "$CACHE/kindle-meta/$stem.meta" ]; then
+        # Leído del propio Kindle (no hay libro de la carpeta que le corresponda).
+        title="$(sed -n 1p "$CACHE/kindle-meta/$stem.meta")"
+        author="$(sed -n 2p "$CACHE/kindle-meta/$stem.meta")"
+        year="$(sed -n 3p "$CACHE/kindle-meta/$stem.meta")"
+        [ -s "$CACHE/kindle-meta/$stem.jpg" ] && cover="$CACHE/kindle-meta/$stem.jpg"
       fi
       printf '%s\n' "$1" | grep -Fx -- "$stem" >/dev/null && infolder=1
     else
@@ -760,7 +813,7 @@ book_meta() {
       printf '%s\n' "$out" | sed -n 's/^Title *: *//p' | sed -n 1p
       printf '%s\n' "$out" | sed -n 's/^Author(s) *: *//p' | sed -n 1p | sed 's/ *\[.*$//'
       # Siempre un renglón, aunque no haya año: el cuarto es el nombre en el Kindle.
-      printf '%s\n' "$(printf '%s\n' "$out" | sed -n 's/^Published *: *//p' | grep -Eo '[0-9]{4}' | sed -n 1p || true)"
+      printf '%s\n' "$(printf '%s\n' "$out" | sed -n 's/^Published *: *//p' | grep -Eo '(1[5-9]|20)[0-9]{2}' | sed -n 1p || true)"
     } >"$meta.tmp"
     mv "$meta.tmp" "$meta"
   fi
