@@ -9,8 +9,8 @@
 #   kindle-send estado [--tsv] [archivo ...]   veredicto de cada libro
 #   kindle-send contenido [--leer]      libros que hay en el Kindle (nombre,
 #                                       bytes, origen: propio o amazon)
-#   kindle-send aplicar [--enviar <ruta>] [--quitar <nombre>] [--restaurar <id>] ...
-#                                       ejecuta un plan completo en el Kindle
+#   kindle-send aplicar [--enviar <ruta>] [--quitar <nombre>] [--restaurar <id>]
+#                       [--traer <nombre>] ...  ejecuta un plan completo en el Kindle
 #   kindle-send borrar <nombre> ...     quita libros del Kindle (con respaldo)
 #   kindle-send historial               lo enviado, quitado y restaurado
 #   kindle-send respaldos               respaldos de lo quitado del Kindle
@@ -557,6 +557,129 @@ restore_backups() {
     fi
     i=$((i + 1))
   done
+  return "$failed"
+}
+
+# Título, autor y año (un renglón cada uno) de un libro del Kindle por su
+# nombre sin extensión: de la ficha de un libro de la carpeta que le
+# corresponda o, si no, de lo leído del propio Kindle.
+meta_for_stem() {
+  local key
+  key="$(awk -v s="$1" 'FNR == 4 && $0 == s { f = FILENAME; sub(/.*\//, "", f); sub(/\.meta$/, "", f); print f; exit }' "$CACHE"/*.meta 2>/dev/null || true)"
+  if [ -n "$key" ]; then
+    sed -n 1,3p "$CACHE/$key.meta"
+  elif [ -e "$CACHE/kindle-meta/$1.meta" ]; then
+    sed -n 1,3p "$CACHE/kindle-meta/$1.meta"
+  fi
+}
+
+# Doble chequeo de un archivo suelto (ClamAV y registro de malware). Imprime
+# veredicto, resultado de ClamAV y del registro, separados por tabulador.
+scan_file() {
+  local f="$1" line clam registro estado=aprobado
+  update_signatures >&2
+  line="$(clamscan --database="$CLAMDB" --no-summary "$f" 2>&1 | tail -1 || true)"
+  case "$line" in
+    *": OK") clam=limpio ;;
+    *" FOUND") clam="infectado (${line##*: })" ;;
+    *) clam=error ;;
+  esac
+  registro="$(mhr_lookup "$(shasum -a 1 "$f" | cut -c1-40)")"
+  case "$clam" in
+    limpio) ;;
+    error) estado=pendiente ;;
+    *) estado=bloqueado ;;
+  esac
+  case "$registro" in
+    detectado*) estado=bloqueado ;;
+    error*) [ "$estado" = bloqueado ] || estado=pendiente ;;
+  esac
+  printf '%s\t%s\t%s\n' "$estado" "$clam" "$registro"
+}
+
+# Trae a la carpeta de libros los libros propios del Kindle dados: se copian a
+# una cuarentena, pasan el doble chequeo, se convierten a EPUB, el EPUB se
+# revisa otra vez y solo entonces entra a la carpeta (con su veredicto ya
+# guardado). Lo que no aprueba se queda en la cuarentena.
+fetch_books() {
+  local id="$1" vol n q stem v clam registro title author dest base k epub failed=0 cmds log="$CACHE/ultima-sesion.log"
+  shift
+  vol="$(kindle_volume || true)"
+  q="$CACHE/cuarentena/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$q"
+  cmds="$q/.cmds"
+  echo "cd documents" >"$cmds"
+  for n in "$@"; do
+    event traer en-curso "$n" "copiando del Kindle"
+    if [ -n "$vol" ]; then
+      cp -X "$vol/documents/$n" "$q/$n" 2>/dev/null || true
+    elif [ "$n" != "${n// /}" ]; then
+      event traer fallo "$n" "nombre con espacios; no se puede copiar"
+      failed=1
+    else
+      echo "get $n $q/$n" >>"$cmds"
+    fi
+  done
+  if [ -z "$vol" ]; then
+    echo "Copiando del Kindle a la cuarentena..."
+    aft-mtp-cli -d Kindle -b -f "$cmds" >"$log" 2>&1 || true
+  fi
+  rm -f "$cmds"
+  for n in "$@"; do
+    [ -f "$q/$n" ] || { event traer fallo "$n" "no se pudo copiar del Kindle"; failed=1; continue; }
+    if [ "$(stat -f %z "$q/$n")" != "$(listed_size "$id" "$n")" ]; then
+      event traer fallo "$n" "la copia quedó incompleta"
+      failed=1
+      continue
+    fi
+    event traer en-curso "$n" "revisando con el antivirus"
+    IFS="$(printf '\t')" read -r v clam registro <<<"$(scan_file "$q/$n")"
+    if [ "$v" != aprobado ]; then
+      event traer fallo "$n" "$([ "$v" = bloqueado ] && echo "bloqueado por el antivirus" || echo "no se pudo revisar"); queda en cuarentena"
+      echo "  FALLO  $n ($v: clamav $clam; registro $registro). Queda en $q" >&2
+      history_add "$id" traido "$n" "" "" fallo
+      failed=1
+      continue
+    fi
+    # Nombre en la carpeta: "Título - Autor.epub", con lo que ya se leyó del Kindle.
+    stem="${n%.*}"
+    title="$(meta_for_stem "$stem" | sed -n 1p)"
+    author="$(meta_for_stem "$stem" | sed -n 2p)"
+    base="$(printf '%s' "${title:-$(printf '%s' "$stem" | tr '_' ' ')}${author:+ - $author}" | tr '/:' '--' | cut -c1-120)"
+    dest="$(books_dir)/$base.epub"
+    k=2
+    while [ -e "$dest" ]; do
+      dest="$(books_dir)/$base ($k).epub"
+      k=$((k + 1))
+    done
+    event traer en-curso "$n" "convirtiendo a EPUB"
+    epub="$q/$stem.epub"
+    case "$(printf '%s' "$n" | tr '[:upper:]' '[:lower:]')" in
+      *.epub) cp "$q/$n" "$epub" ;;
+      *) ebook-convert "$q/$n" "$epub" >"$q/$stem.log" 2>&1 || {
+        event traer fallo "$n" "no se pudo convertir a EPUB"
+        failed=1
+        continue
+      } ;;
+    esac
+    event traer en-curso "$n" "revisando el EPUB"
+    IFS="$(printf '\t')" read -r v clam registro <<<"$(scan_file "$epub")"
+    if [ "$v" != aprobado ]; then
+      event traer fallo "$n" "el EPUB no pasó la revisión; queda en cuarentena"
+      failed=1
+      continue
+    fi
+    mv "$epub" "$dest"
+    # El veredicto del EPUB se guarda: entra a la carpeta ya revisado.
+    k="$(shasum -a 256 "$dest" | cut -c1-64)"
+    printf 'estado=aprobado\nclamav=%s\nregistro=%s\nvirustotal=omitido\nsha256=%s\narchivo=%s\nfecha=%s\n' \
+      "$clam (traído del Kindle)" "$registro" "$k" "$dest" "$(date '+%Y-%m-%d %H:%M:%S')" >"$CACHE/${k:0:16}.check"
+    rm -f "$q/$n" "$q/$stem.log"
+    echo "  traído  $n -> $(basename "$dest")"
+    event traer listo "$n"
+    history_add "$id" traido "$n" "${title:-$base}"
+  done
+  rmdir "$q" 2>/dev/null || true
   return "$failed"
 }
 
@@ -1161,6 +1284,7 @@ case "${1:-}" in
     sends=()
     removes=()
     restores=()
+    fetches=()
     if [ "$cmd" = borrar ]; then
       removes=("$@")
     else
@@ -1170,13 +1294,15 @@ case "${1:-}" in
           --enviar) sends+=("$2") ;;
           --quitar) removes+=("$2") ;;
           --restaurar) restores+=("$2") ;;
+          --traer) fetches+=("$2") ;;
           *) die "opción desconocida: $1" ;;
         esac
         shift 2
       done
     fi
-    [ $((${#sends[@]} + ${#removes[@]} + ${#restores[@]})) -gt 0 ] || die "el plan está vacío"
+    [ $((${#sends[@]} + ${#removes[@]} + ${#restores[@]} + ${#fetches[@]})) -gt 0 ] || die "el plan está vacío"
     [ ${#removes[@]} -eq 0 ] || check_names "${removes[@]}"
+    [ ${#fetches[@]} -eq 0 ] || check_names "${fetches[@]}"
     id="$(kindle_serial)"
     [ -n "$id" ] || die "conecta el Kindle"
     kindle_register "$id"
@@ -1184,6 +1310,16 @@ case "${1:-}" in
     echo "Kindle: $(kindle_name "$id")"
     read_kindle "$id" || die "no pude leer el Kindle; desbloquéalo y vuelve a intentar"
     failed=0
+    # Primero se trae (por si el mismo plan también lo quita del Kindle).
+    if [ ${#fetches[@]} -gt 0 ]; then
+      for n in "${fetches[@]}"; do
+        if [ "$(awk -F'\t' -v n="$n" '$1 == n { print $3; exit }' "$(listing_file "$id")")" != propio ]; then
+          event traer fallo "$n" "no está en el Kindle o es de Amazon"
+          die "no está en el Kindle o es de Amazon (solo lectura): $n"
+        fi
+      done
+      fetch_books "$id" "${fetches[@]}" || failed=1
+    fi
     if [ ${#removes[@]} -gt 0 ]; then
       for n in "${removes[@]}"; do
         if [ "$(awk -F'\t' -v n="$n" '$1 == n { print $3; exit }' "$(listing_file "$id")")" != propio ]; then

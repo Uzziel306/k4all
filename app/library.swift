@@ -448,6 +448,9 @@ struct MacPane: View {
     let scrolls: Bool
     @State private var targeted = false
 
+    /// Lo que va a llegar a la carpeta desde el Kindle.
+    private var incoming: [PlanOp] { model.plan.filter { if case .fetch = $0 { return true } else { return false } } }
+
     private let columns = [GridItem(.adaptive(minimum: 112, maximum: 132), spacing: 16, alignment: .top)]
 
     var body: some View {
@@ -495,13 +498,13 @@ struct MacPane: View {
         }
         .overlay {
             DropVeil(
-                active: model.dragging == .kindleBooks, targeted: targeted, icon: "tray.and.arrow.down",
-                text: "Suelta para quitarlo del Kindle\n(queda una copia en la Mac)", color: Palette.remove)
+                active: model.dragging == .kindleBooks, targeted: targeted, icon: "square.and.arrow.down",
+                text: "Suelta para traerlo a tu carpeta\n(se revisa con el antivirus)", color: .green)
         }
         .acceptDrops(
             files: true, isTargeted: $targeted,
             text: { text in
-                if let (kind, ids) = DragPayload.decode(text), kind == .kindleBooks { model.planRemove(ids) }
+                if let (kind, ids) = DragPayload.decode(text), kind == .kindleBooks { model.planFetch(ids) }
             },
             urls: { model.importFiles($0) })
     }
@@ -512,11 +515,11 @@ struct MacPane: View {
                 icon: "folder.fill", title: "Leyendo tu carpeta", step: model.folderStep ?? "Abriendo tu carpeta…",
                 note: "La primera vez se leen el título, el autor y la portada de cada libro.",
                 color: .secondary, full: true)
-        } else if model.books.isEmpty {
+        } else if model.books.isEmpty && incoming.isEmpty {
             EmptyState(
                 icon: "books.vertical", title: "No hay libros .epub en esta carpeta",
                 text: "Arrastra aquí archivos .epub desde Finder; se revisan solos con el antivirus.")
-        } else if model.visibleBooks.isEmpty {
+        } else if model.visibleBooks.isEmpty && incoming.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "checkmark.seal.fill").font(.system(size: 40)).foregroundStyle(Palette.kindle)
                 Text("Todo tu carpeta ya está en \(model.kindleName.isEmpty ? "el Kindle" : model.kindleName)")
@@ -527,6 +530,7 @@ struct MacPane: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             let grid = LazyVGrid(columns: columns, spacing: 20) {
+                ForEach(incoming) { op in GhostCard(model: model, op: op) }
                 ForEach(model.visibleBooks) { book in MacCard(model: model, book: book) }
             }
             .padding(16)
@@ -794,7 +798,12 @@ struct KindlePane: View {
     private let columns = [GridItem(.adaptive(minimum: 112, maximum: 132), spacing: 16, alignment: .top)]
 
     private var incoming: [PlanOp] {
-        model.plan.filter { if case .remove = $0 { return false } else { return true } }
+        model.plan.filter {
+            switch $0 {
+            case .remove, .fetch: return false
+            default: return true
+            }
+        }
     }
 
     private var subtitle: String {
@@ -811,6 +820,15 @@ struct KindlePane: View {
                 icon: "book.closed.fill", title: model.kindleName.isEmpty ? "Kindle" : model.kindleName,
                 countText: "\(model.ownKindleBooks.count + model.amazonBooks.count)", color: Palette.kindle, subtitle: subtitle
             ) {
+                if model.kindleSelection.contains(where: { f in model.kindleBooks.contains { $0.file == f && model.canFetch($0) } }) {
+                    Button {
+                        model.planFetch(Array(model.kindleSelection))
+                    } label: {
+                        Label("A tu carpeta", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.applying)
+                }
                 if !model.kindleSelection.isEmpty {
                     Button(role: .destructive) {
                         model.planRemove(Array(model.kindleSelection))
@@ -1060,6 +1078,7 @@ struct KindleCard: View {
 
     private var selected: Bool { model.kindleSelection.contains(item.file) }
     private var planState: OpState? { model.state(.remove(item.file)) }
+    private var fetchState: OpState? { model.state(.fetch(item.file)) }
 
     private func link(_ inside: Bool, _ file: String) {
         guard !file.isEmpty else { return }
@@ -1103,6 +1122,14 @@ struct KindleCard: View {
                         }
                     }
                 }
+                .overlay(alignment: .bottomLeading) {
+                    if hover, !model.applying, planState == nil, model.canFetch(item) {
+                        HoverAction(icon: "square.and.arrow.down", color: .green, help: "Traer a tu carpeta (se revisa con el antivirus)") {
+                            model.planFetch([item.file])
+                        }
+                        .padding(6)
+                    }
+                }
                 .shadow(color: .black.opacity(selected ? 0.3 : 0.18), radius: selected ? 6 : 3, y: 2)
                 .saturation(planState != nil ? 0.1 : 1)
                 .opacity(planState == .done ? 0.3 : 1)
@@ -1112,6 +1139,8 @@ struct KindleCard: View {
             Text(item.author.isEmpty ? " " : item.author).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             if let planState {
                 OpBadge(state: planState, label: "por quitar", color: Palette.remove)
+            } else if let fetchState {
+                OpBadge(state: fetchState, label: "por traer", color: .green)
             } else if !item.inFolder {
                 Chip(text: "Sin copia en la carpeta", icon: "exclamationmark.circle", color: Palette.amazon)
                     .help("Si lo quitas, queda un respaldo en la Mac que puedes restaurar desde el Historial.")
@@ -1127,6 +1156,10 @@ struct KindleCard: View {
             link(inside, item.inFolder ? item.file : "")
         }
         .onTapGesture { clickSelect(item.file, in: &model.kindleSelection) }
+        .contextMenu {
+            if model.canFetch(item) { Button("Traer a tu carpeta") { model.planFetch([item.file]) } }
+            if planState == nil { Button("Quitar del Kindle…", role: .destructive) { model.planRemove([item.file]) } }
+        }
         .modifier(DragSource(enabled: planState == nil && !model.applying) {
             model.beginDrag(.kindleBooks)
             return DragPayload.encode(.kindleBooks, model.dragIDs(item.file, selection: model.kindleSelection))
@@ -1153,6 +1186,9 @@ struct GhostCard: View {
             let b = model.backup(id)
             return (b.map { $0.title.isEmpty ? readableName($0.file) : $0.title } ?? id, b?.author ?? "", b?.cover ?? "", "por restaurar")
         case .remove(let file): return (readableName(file), "", "", "por quitar")
+        case .fetch(let file):
+            let item = model.kindleBooks.first { $0.file == file }
+            return (item?.title ?? readableName(file), item?.author ?? "", item?.cover ?? "", "por traer")
         }
     }
 
@@ -1193,7 +1229,7 @@ struct GhostCard: View {
             Text(info.title).font(.system(size: 12, weight: .semibold)).lineLimit(2).frame(height: 30, alignment: .topLeading)
                 .foregroundStyle(.secondary)
             Text(info.author.isEmpty ? " " : info.author).font(.system(size: 11)).foregroundStyle(.tertiary).lineLimit(1)
-            OpBadge(state: state, label: info.label, color: Palette.kindle)
+            OpBadge(state: state, label: info.label, color: { if case .fetch = op { return Color.green } else { return Palette.kindle } }())
         }
         .frame(width: 112)
         .onHover { inside in withAnimation(.easeOut(duration: 0.15)) { hover = inside } }
@@ -1274,6 +1310,10 @@ struct PlanBar: View {
             if p.send > 0 { Chip(text: "\(p.send) por enviar", icon: "arrow.right", color: Palette.kindle) }
             if p.remove > 0 { Chip(text: "\(p.remove) por quitar", icon: "trash", color: Palette.remove) }
             if p.restore > 0 { Chip(text: "\(p.restore) por restaurar", icon: "arrow.uturn.backward", color: .green) }
+            if p.fetch > 0 {
+                Chip(text: "\(p.fetch) por traer", icon: "square.and.arrow.down", color: .green)
+                    .help("Se copian a una cuarentena, se revisan con el antivirus y solo si pasan entran a tu carpeta como EPUB.")
+            }
             if failed > 0 { Chip(text: "\(failed) con error", icon: "exclamationmark.triangle.fill", color: .red) }
             Spacer()
             if !model.kindleConnected {
@@ -1316,6 +1356,15 @@ struct PlanBar: View {
                 .font(.headline)
             Text(model.status).font(.callout).foregroundStyle(.secondary).lineLimit(1)
             Spacer()
+            if model.status.contains("«Todos»") {
+                Button("Ver en Todos") {
+                    withAnimation {
+                        model.showAllMac = true
+                        model.lastResult = nil
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
             Button("Entendido") { withAnimation { model.lastResult = nil } }.buttonStyle(.bordered)
         }
     }
@@ -1334,7 +1383,7 @@ struct HistoryPanel: View {
             switch filter {
             case "envios": return e.action == "enviado" || e.action == "sanado"
             case "quitados": return e.action == "quitado"
-            case "restaurados": return e.action == "restaurado"
+            case "restaurados": return e.action == "restaurado" || e.action == "traido"
             default: return true
             }
         }
@@ -1368,7 +1417,7 @@ struct HistoryPanel: View {
                     Text("Todo").tag("todo")
                     Text("Envíos").tag("envios")
                     Text("Quitados").tag("quitados")
-                    Text("Restaurados").tag("restaurados")
+                    Text("A la Mac").tag("restaurados")
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -1461,6 +1510,7 @@ struct HistoryRow: View {
         case "sanado": return ("wand.and.stars", .purple, "Portada arreglada en")
         case "quitado": return ("trash.circle.fill", Palette.remove, "Quitado de")
         case "restaurado": return ("arrow.uturn.backward.circle.fill", .green, "Restaurado a")
+        case "traido": return ("square.and.arrow.down.fill", .green, "Traído a tu carpeta desde")
         case "respaldo-eliminado": return ("externaldrive.badge.xmark", .gray, "Respaldo eliminado · era de")
         default: return ("circle.fill", .gray, entry.action)
         }

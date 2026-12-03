@@ -24,6 +24,7 @@ También puedes bajar `Kindle-4-All.dmg` de [Releases](https://github.com/Uzziel
 - **Doble chequeo de cada libro** antes de que llegue al Kindle: ClamAV local y el registro público de malware de Team Cymru (por DNS, solo el hash). VirusTotal es opcional.
 - **Tu carpeta y el Kindle lado a lado.** Arrastras para enviar, quitar o restaurar; los cambios se juntan en un plan y se aplican en una sola conexión.
 - **El Kindle es la fuente de verdad:** lo que tiene se lee del aparato. Cada Kindle se reconoce por su número de serie.
+- **Traer a tu carpeta** los libros que están en el Kindle y no en tu Mac (por ejemplo, pasados desde otra Mac): se copian a una cuarentena, pasan el doble chequeo, se convierten a EPUB, se revisan otra vez y solo entonces entran a tu carpeta.
 - **Respaldo antes de quitar:** el libro y su página y notas quedan en la Mac, con historial y botón para restaurar.
 - **Portadas que sí se ven:** los libros se envían como documento personal y con su portada.
 - **Lector integrado** para EPUB, AZW3, MOBI, FB2, CBZ y PDF, que recuerda dónde ibas.

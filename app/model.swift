@@ -83,12 +83,14 @@ enum PlanOp: Hashable, Identifiable {
     case send(String)  // ruta del EPUB
     case remove(String)  // archivo en el Kindle
     case restore(String)  // id del respaldo
+    case fetch(String)  // archivo del Kindle que se trae a la carpeta
 
     var id: String {
         switch self {
         case .send(let p): return "enviar:" + p
         case .remove(let f): return "quitar:" + f
         case .restore(let b): return "restaurar:" + b
+        case .fetch(let f): return "traer:" + f
         }
     }
 
@@ -98,6 +100,7 @@ enum PlanOp: Hashable, Identifiable {
         case "enviar": self = .send(item)
         case "quitar": self = .remove(item)
         case "restaurar": self = .restore(item)
+        case "traer": self = .fetch(item)
         default: return nil
         }
     }
@@ -250,15 +253,19 @@ final class Model: ObservableObject {
     /// planeado, lo bloqueado y lo pendiente, para que no se pierda de vista).
     var visibleBooks: [Book] { showAllMac ? books : books.filter { !$0.onKindle } }
 
-    var planned: (send: Int, remove: Int, restore: Int) {
-        plan.reduce(into: (0, 0, 0)) { r, op in
+    var planned: (send: Int, remove: Int, restore: Int, fetch: Int) {
+        plan.reduce(into: (0, 0, 0, 0)) { r, op in
             switch op {
             case .send: r.0 += 1
             case .remove: r.1 += 1
             case .restore: r.2 += 1
+            case .fetch: r.3 += 1
             }
         }
     }
+
+    /// Libro propio del Kindle que no tiene copia en la carpeta: se puede traer.
+    func canFetch(_ item: KindleBook) -> Bool { !item.fromAmazon && !item.inFolder && !plan.contains(.fetch(item.file)) }
 
     func state(_ op: PlanOp) -> OpState? { plan.contains(op) ? (states[op] ?? .queued) : nil }
 
@@ -467,6 +474,7 @@ final class Model: ObservableObject {
             case .send(let p): return book(p) == nil || book(p)!.onKindle
             case .remove(let f): return !kindle.contains { $0.file == f }
             case .restore: return false
+            case .fetch(let f): return !kindle.contains { $0.file == f && !$0.inFolder }
             }
         }
         await loadHistory()
@@ -650,6 +658,30 @@ final class Model: ObservableObject {
         lastResult = nil
     }
 
+    /// Trae a la carpeta libros propios del Kindle que no están en ella. Los que
+    /// ya tienen copia no hacen falta y se avisa.
+    func planFetch(_ files: [String]) {
+        guard !applying else { return }
+        var already = 0
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
+            for file in files {
+                guard let item = kindleBooks.first(where: { $0.file == file }), !item.fromAmazon else { continue }
+                if item.inFolder {
+                    already += 1
+                } else if canFetch(item) {
+                    plan.append(.fetch(file))
+                    states[.fetch(file)] = .queued
+                }
+            }
+            kindleSelection.removeAll()
+        }
+        if already > 0 {
+            status = already == 1 ? "Ese libro ya está en tu carpeta." : "\(already) de esos libros ya están en tu carpeta."
+            statusIsError = false
+        }
+        lastResult = nil
+    }
+
     func cancel(_ op: PlanOp) {
         guard !applying else { return }
         withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
@@ -677,6 +709,7 @@ final class Model: ObservableObject {
             case .send(let p): args += ["--enviar", p]
             case .remove(let f): args += ["--quitar", f]
             case .restore(let b): args += ["--restaurar", b]
+            case .fetch(let f): args += ["--traer", f]
             }
             states[op] = .queued
         }
@@ -693,6 +726,12 @@ final class Model: ObservableObject {
         lastResult = (done.count, ops.count - done.count)
         applying = false
         await refresh(autoReview: false)
+        // Lo traído está también en el Kindle: en "Faltan" no se ve; se dice dónde está.
+        let fetched = done.filter { if case .fetch = $0 { return true } else { return false } }.count
+        if fetched > 0, !showAllMac {
+            status = "Traídos a tu carpeta: \(fetched). Como también están en el Kindle, los ves en «Todos»."
+            statusIsError = false
+        }
         // Las palomitas se ven un momento antes de que lo aplicado salga del plan.
         try? await Task.sleep(nanoseconds: 1_200_000_000)
         withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) {
@@ -816,6 +855,10 @@ final class Model: ObservableObject {
         if let own = ownKindleBooks.first {
             plan.append(.remove(own.file))
             states[.remove(own.file)] = .failed("no pude respaldarlo")
+        }
+        if let last = ownKindleBooks.last {
+            plan.append(.fetch(last.file))
+            states[.fetch(last.file)] = .running("revisando con el antivirus")
         }
         showAllMac = true
         hoverLink = ownKindleBooks.dropFirst(3).first?.file
