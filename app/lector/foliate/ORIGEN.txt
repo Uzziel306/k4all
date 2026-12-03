@@ -1,0 +1,1 @@
+foliate-js (MIT) de https://github.com/johnfactotum/foliate-js, commit 78914aef4466eb960965702401634c2cb348e9b1 (1 may 2026). Solo los módulos que usa el lector; sin pdf.js ni tts.js.

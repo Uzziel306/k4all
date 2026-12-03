@@ -1,0 +1,42 @@
+KINDLE 4 ALL
+Pasa tus libros EPUB al Kindle por USB, revisados con antivirus.
+
+INSTALAR (una sola vez)
+
+1. Arrastra "Kindle 4 All" a la carpeta Aplicaciones.
+
+2. Ábrela desde Aplicaciones. Como la app todavía no está firmada por
+   Apple, la primera vez macOS la va a bloquear con un aviso. Para
+   permitirla:
+     - Abre Ajustes del Sistema → Privacidad y seguridad.
+     - Baja hasta "Seguridad": verás un aviso sobre "Kindle 4 All".
+     - Presiona "Abrir de todos modos" y confirma con tu contraseña.
+   Solo se hace una vez. Al abrir, la app prepara sola su antivirus.
+   Si algo raro pasa (por ejemplo, macOS avisa sobre "clamscan"), abre
+   Terminal, pega esta línea, presiona Enter y vuelve a abrir la app:
+     xattr -dr com.apple.quarantine "/Applications/Kindle 4 All.app"
+
+3. Al abrirla por primera vez, un asistente revisa lo que falta:
+     - Antivirus: ya viene incluido (ClamAV). La app descarga sus
+       firmas de virus (unos 110 MB) y las actualiza sola cada día.
+     - Calibre: es el programa que convierte los libros al formato del
+       Kindle. Si no lo tienes, el asistente abre su página oficial;
+       descárgalo y arrástralo a Aplicaciones. La app lo detecta sola.
+   Hasta que el antivirus esté listo no se revisa ni se envía nada.
+
+USAR
+
+- Elige la carpeta donde guardas tus .epub. Los libros nuevos se revisan
+  solos con el antivirus.
+- Conecta tu Kindle por USB y desbloquéalo.
+- Arrastra libros de tu carpeta al Kindle (o del Kindle a tu carpeta para
+  quitarlos; queda una copia en la Mac). Presiona "Aplicar".
+- Doble clic en una portada para leerla en la Mac.
+- El botón "Historial" muestra lo que enviaste, quitaste y restauraste.
+
+Funciona en Macs con chip Apple (M1 o más nuevo) y macOS 14 o más nuevo,
+con Kindles de cualquier modelo.
+
+Incluye software libre: ClamAV (GPL), android-file-transfer-linux (LGPL)
+y foliate-js (MIT). Sus licencias están dentro de la app, en
+Contents/Resources/licencias.

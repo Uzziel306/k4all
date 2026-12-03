@@ -1,0 +1,1388 @@
+#!/bin/bash
+# kindle-send: revisa, convierte y copia libros al Kindle por USB (MTP o disco).
+#
+# Uso:
+#   kindle-send [archivo ...]           envía los libros que pasaron la revisión
+#   kindle-send revisar [archivo ...]   doble chequeo; guarda el veredicto
+#   kindle-send sanar                   reemplaza en el Kindle conectado los
+#                                       libros que no tienen la versión actual
+#   kindle-send estado [--tsv] [archivo ...]   veredicto de cada libro
+#   kindle-send contenido [--leer]      libros que hay en el Kindle (nombre,
+#                                       bytes, origen: propio o amazon)
+#   kindle-send aplicar [--enviar <ruta>] [--quitar <nombre>] [--restaurar <id>] ...
+#                                       ejecuta un plan completo en el Kindle
+#   kindle-send borrar <nombre> ...     quita libros del Kindle (con respaldo)
+#   kindle-send historial               lo enviado, quitado y restaurado
+#   kindle-send respaldos               respaldos de lo quitado del Kindle
+#   kindle-send respaldo-borrar <id>... elimina respaldos de la Mac
+#   kindle-send catalogo                carpeta y Kindle juntos, para la app
+#   kindle-send requisitos              qué falta para funcionar (para la app)
+#   kindle-send firmas                  descarga o actualiza las firmas del antivirus
+#   kindle-send instalar-calibre        baja Calibre oficial, verifica su firma e instala
+#   kindle-send conectado               indica si hay un Kindle por USB y cuál
+#   kindle-send kindles                 lista los Kindle conocidos
+#   kindle-send nombre [texto]          muestra o cambia el nombre del conectado
+#   kindle-send carpeta [ruta]          muestra o cambia la carpeta de libros
+# Sin archivos trabaja sobre los .epub de la carpeta de libros (~/Kindle si no
+# se ha elegido otra): al enviar, solo los que no están en el Kindle; al
+# revisar, solo los que no tienen veredicto.
+# --tsv es para la app: veredicto, en el Kindle (0/1), ClamAV, registro en
+# línea, ruta, título, autor, año, miniatura de la portada (ruta o vacío) y
+# nombre del archivo en el Kindle.
+#
+# Lo que hay en cada Kindle se lee del propio Kindle (su carpeta documents) y
+# no se lleva registro aparte de lo enviado. Un libro está en el Kindle si ahí
+# hay un archivo con el nombre que le da este script (título y autor). La
+# última lectura de cada Kindle queda en la caché para cuando no está
+# conectado; se renueva al conectarlo y en cada envío o borrado. Cada Kindle se
+# identifica por su número de serie USB; su nombre vive en
+# ~/.config/kindle-send/kindles/<serie>/nombre.
+#
+# Solo se quita del Kindle lo propio (la raíz de documents). Lo de Amazon
+# (documents/Downloads/Items01 o nombres con ASIN) se lista como solo lectura.
+# Antes de quitar algo se respalda en ~/.config/kindle-send/respaldos/<id>/,
+# con su carpeta .sdr (página y notas), y se puede restaurar a cualquier
+# Kindle. Cada envío, quitado y restauración queda en historial.tsv. Con
+# KINDLE_SEND_EVENTOS=1 se imprime además un renglón por paso de cada libro
+# ("§", operación, estado, libro, detalle) para que la app muestre su avance.
+#
+# Nada llega al Kindle sin veredicto "aprobado": lo que no esté revisado se
+# revisa antes de enviar. `revisar` puede correr aparte, en cuanto llega un
+# libro, para que el envío no tenga que esperar.
+#
+# Doble chequeo: ClamAV local y el registro público de malware de Team Cymru,
+# que se consulta por DNS con el SHA-1 del archivo y no necesita clave. El
+# registro conoce malware ya visto; "sin reportes" no certifica un archivo
+# nuevo. Si alguno de los dos no puede correr, el libro queda pendiente.
+#
+# VirusTotal es un tercer chequeo opcional: solo recibe el SHA-256 (nunca el
+# archivo) y necesita API key en VT_API_KEY o en el llavero:
+#   security add-generic-password -s kindle-send-virustotal -a "$USER" -w
+#
+# Requiere Calibre (la app de calibre-ebook.com o de Homebrew), ClamAV y
+# aft-mtp-cli. Dentro de Kindle 4 All el antivirus y aft-mtp-cli vienen
+# empacados (Resources/bin) y se usan antes que los de Homebrew.
+#
+# Kindle con MTP (2021 en adelante): todo (cd, put, lsext) va en una sola
+# sesión de aft-mtp-cli. Los anteriores se montan como disco y se copia
+# directo; los Kindle 1, 2 y DX reciben MOBI. En las pruebas,
+# las herramientas basadas en libmtp (mtp-*, ebook-device) sacaron al Kindle
+# del modo USB al cerrar su sesión; aft-mtp-cli no.
+set -euo pipefail
+
+# Dentro de la app: herramientas empacadas primero, y Calibre instalado como app.
+here="$(cd "$(dirname "$0")" && pwd)"
+if [ -d "$here/bin" ]; then
+  PATH="$here/bin:$PATH"
+fi
+if [ -d "$here/clamav-certs" ]; then
+  export CVD_CERTS_DIR="$here/clamav-certs"
+fi
+PATH="$PATH:/Applications/calibre.app/Contents/MacOS:$HOME/Applications/calibre.app/Contents/MacOS"
+# Calibre en cualquier otra carpeta: se busca con Spotlight por su identificador.
+if ! command -v ebook-convert >/dev/null; then
+  calibre_app="$(mdfind "kMDItemCFBundleIdentifier == 'net.kovidgoyal.calibre'" 2>/dev/null | sed -n 1p || true)"
+  if [ -n "$calibre_app" ] && [ -x "$calibre_app/Contents/MacOS/ebook-convert" ]; then
+    PATH="$PATH:$calibre_app/Contents/MacOS"
+  fi
+fi
+CALIBRE_TEAM=NTY7FVCEKP # Kovid Goyal, autor de Calibre
+
+CACHE="${KINDLE_SEND_CACHE:-$HOME/Library/Caches/kindle-send}"
+CONFIG="${KINDLE_SEND_CONFIG:-$HOME/.config/kindle-send}"
+CLAMDB="$CACHE/clamdb"
+KINDLES="$CONFIG/kindles"
+BACKUPS="$CONFIG/respaldos"
+HISTORY="$CONFIG/historial.tsv"
+WAIT_SECS="${KINDLE_SEND_WAIT:-300}"
+AMAZON_VENDOR_ID=6473 # 0x1949
+
+die() {
+  echo "kindle-send: $*" >&2
+  exit 1
+}
+
+# Imprime el número de serie USB del Kindle conectado (vacío si no hay uno).
+# Un Kindle sin serie legible queda como "sin-serie".
+# awk termina al encontrar el Kindle; el corte de ioreg no es un error.
+kindle_serial() {
+  local s
+  s="$(ioreg -p IOUSB -l -w 0 | awk -v vid="$AMAZON_VENDOR_ID" '
+    /\+-o / { if (v == vid) { print (s == "" ? "-" : s); found = 1; exit } v = ""; s = "" }
+    /"idVendor" = / { v = $NF }
+    /"USB Serial Number" = / { s = $0; sub(/.*= "/, "", s); sub(/".*/, "", s) }
+    END { if (!found && v == vid) print (s == "" ? "-" : s) }' || true)"
+  s="$(printf '%s' "$s" | LC_ALL=C tr -cd 'A-Za-z0-9-')"
+  case "$s" in
+    "") ;;
+    -) echo sin-serie ;;
+    *) echo "$s" ;;
+  esac
+}
+
+# Da de alta el Kindle la primera vez que aparece, con un nombre hecho del final
+# de su serie, y lo deja como el último conectado.
+kindle_register() {
+  local d="$KINDLES/$1"
+  if [ ! -d "$d" ]; then
+    mkdir -p "$d"
+    printf 'Kindle %s\n' "${1: -4}" >"$d/nombre"
+  fi
+  printf '%s\n' "$1" >"$CONFIG/ultimo"
+}
+
+# Última lectura del contenido de un Kindle: un renglón por libro, nombre y
+# bytes separados por tabulador.
+listing_file() { printf '%s\n' "$CACHE/kindles/$1.tsv"; }
+
+save_listing() {
+  local f
+  f="$(listing_file "$1")"
+  mkdir -p "$(dirname "$f")"
+  cat >"$f.tmp"
+  mv "$f.tmp" "$f"
+}
+
+# Todo lo que lista lsext/lsext-r de aft-mtp-cli, sin carpetas: nombre (con su
+# ruta desde documents) y bytes. Columnas: id, almacenamiento, formato, bytes,
+# fecha y nombre, que puede llevar espacios.
+lsext_entries() {
+  awk '$1 ~ /^[0-9]+$/ && $3 != "Association" {
+    n = $0
+    for (i = 1; i <= 5; i++) sub(/^[ \t]*[^ \t]+/, "", n)
+    sub(/^[ \t]+/, "", n); sub(/[ \t]+$/, "", n)
+    print n "\t" $4
+  }' "$1"
+}
+
+# Libros de documents: nombre, bytes y origen. Propio es lo de la raíz; lo de
+# Amazon vive en Downloads/Items01 o, en Kindles viejos, lleva el ASIN en el
+# nombre. Lo demás (diccionarios, .sdr, caché) no se lista.
+classify_books() {
+  awk -F'\t' '{
+    n = $1; l = tolower(n)
+    if (l !~ /\.(azw3|azw|mobi|kfx|pdf|txt|prc)$/ || n ~ /(^|\/)My Clippings/) next
+    if (n ~ /\//) { if (n !~ /^Downloads\/Items01\/[^\/]+$/) next; o = "amazon" }
+    else if (n ~ /_B0[0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]|-asin_|_EBOK|_PDOC|cdeKey/) o = "amazon"
+    else o = "propio"
+    print n "\t" $2 "\t" o
+  }'
+}
+
+parse_lsext() { lsext_entries "$1" | classify_books; }
+
+volume_entries() {
+  local f
+  for f in "$1/documents"/* "$1/documents/Downloads/Items01"/*; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in ._*) continue ;; esac
+    printf '%s\t%s\n' "${f#"$1/documents/"}" "$(stat -f %z "$f")"
+  done
+}
+
+volume_listing() { volume_entries "$1" | classify_books; }
+
+# ASIN (código de Amazon) en el nombre de un archivo de Amazon, si lo lleva.
+asin_of() {
+  printf '%s\n' "$1" | grep -Eo '_B[0-9A-Z]{9}' | tail -1 | cut -c2- || true
+}
+
+# Portadas de lo de Amazon: el Kindle las guarda por ASIN en
+# system/thumbnails. Se bajan una vez a la caché; las de ~1 KB son un ícono
+# genérico y no se usan.
+fetch_amazon_covers() {
+  local id="$1" vol="$2" log="$3" dir="$CACHE/amazon" asin f cmds want=0
+  mkdir -p "$dir"
+  if [ -n "$vol" ]; then
+    awk -F'\t' '$3 == "amazon" { print $1 }' "$(listing_file "$id")" | while IFS= read -r f; do
+      asin="$(asin_of "$f")"
+      [ -n "$asin" ] && [ ! -s "$dir/$asin.jpg" ] || continue
+      for f in "$vol/system/thumbnails/thumbnail_${asin}_"*_portrait.jpg; do
+        [ -f "$f" ] && [ "$(stat -f %z "$f")" -gt 2000 ] && cp "$f" "$dir/$asin.jpg" && break
+      done
+    done
+    return 0
+  fi
+  cmds="$(mktemp "$CACHE/cmds.XXXXXX")"
+  printf 'cd system\ncd thumbnails\n' >"$cmds"
+  for asin in $(awk -F'\t' '$3 == "amazon" { print $1 }' "$(listing_file "$id")" | while IFS= read -r f; do asin_of "$f"; done); do
+    [ -s "$dir/$asin.jpg" ] && continue
+    # El listado de thumbnails viene al final de la lectura (nombre y bytes).
+    f="$(lsext_entries "$log" | awk -F'\t' -v a="thumbnail_${asin}_" 'index($1, a) == 1 && $1 ~ /_portrait\.jpg$/ && $2 > 2000 { print $1; exit }')"
+    [ -n "$f" ] || continue
+    echo "get $f $dir/$asin.jpg" >>"$cmds"
+    want=1
+  done
+  if [ "$want" -eq 1 ]; then
+    aft-mtp-cli -d Kindle -b -f "$cmds" >/dev/null 2>&1 || true
+  fi
+  rm -f "$cmds"
+}
+
+# Lee el contenido del Kindle conectado y lo guarda. Falla (sin tocar la
+# lectura anterior) si el Kindle no abre sesión MTP ni está montado. La salida
+# completa de lsext-r queda en lectura.log para ubicar las carpetas .sdr; en la
+# misma sesión se listan las portadas que guarda el Kindle.
+read_kindle() {
+  local id="$1" vol log="$CACHE/lectura.log" cmds
+  vol="$(kindle_volume || true)"
+  if [ -n "$vol" ]; then
+    volume_listing "$vol" | save_listing "$id"
+    fetch_amazon_covers "$id" "$vol" ""
+    return 0
+  fi
+  cmds="$(mktemp "$CACHE/cmds.XXXXXX")"
+  printf 'cd documents\nlsext-r\ncd ..\ncd system\ncd thumbnails\nlsext\n' >"$cmds"
+  aft-mtp-cli -d Kindle -b -f "$cmds" >"$log.tmp" 2>&1 || true
+  rm -f "$cmds"
+  grep 'selected storage' "$log.tmp" >/dev/null || return 1
+  mv "$log.tmp" "$log"
+  parse_lsext "$log" | save_listing "$id"
+  fetch_amazon_covers "$id" "" "$log"
+}
+
+# Imprime el renglón (nombre, bytes, origen) con que un libro propio está en el
+# Kindle, buscando por el nombre sin extensión; nada si no está.
+on_kindle() {
+  local f
+  f="$(listing_file "$1")"
+  [ -e "$f" ] || return 0
+  awk -F'\t' -v s="$2" '$3 != "amazon" { n = $1; sub(/\.[^.]*$/, "", n) } $3 != "amazon" && n == s { print; exit }' "$f"
+}
+
+# Bytes de un archivo según la última lectura del Kindle.
+listed_size() {
+  awk -F'\t' -v n="$2" '$1 == n { print $2; exit }' "$(listing_file "$1")" 2>/dev/null || true
+}
+
+# Archivos de la carpeta .sdr de un libro (página y notas), por MTP o disco.
+sdr_files() {
+  local vol="$1" stem="$2" f
+  if [ -n "$vol" ]; then
+    for f in "$vol/documents/$stem.sdr"/*; do
+      [ -f "$f" ] && basename "$f"
+    done
+    return 0
+  fi
+  [ -e "$CACHE/lectura.log" ] || return 0
+  lsext_entries "$CACHE/lectura.log" | awk -F'\t' -v p="$stem.sdr/" 'index($1, p) == 1 {
+    r = substr($1, length(p) + 1); if (r !~ /\//) print r }'
+}
+
+# Un paso de un libro, para la app (solo con KINDLE_SEND_EVENTOS=1).
+event() {
+  if [ -n "${KINDLE_SEND_EVENTOS:-}" ]; then
+    printf '§\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}"
+  fi
+  return 0
+}
+
+# Renglón del historial: fecha, serie y nombre del Kindle, acción, archivo,
+# título, respaldo y resultado.
+history_add() {
+  mkdir -p "$CONFIG"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$(kindle_name "$1")" \
+    "$2" "$3" "$(printf '%s' "${4:-}" | tr '\t\n' '  ')" "${5:-}" "${6:-ok}" >>"$HISTORY"
+}
+
+# Nombres de libro aceptables para quitar: sueltos, sin rutas ni ocultos.
+check_names() {
+  local n
+  for n in "$@"; do
+    case "$n" in
+      */* | .* | "") die "nombre no válido: $n" ;;
+    esac
+    case "$(printf '%s' "$n" | tr '[:upper:]' '[:lower:]')" in
+      *.azw3 | *.azw | *.mobi | *.kfx | *.pdf | *.txt | *.prc) ;;
+      *) die "no es un libro: $n" ;;
+    esac
+  done
+}
+
+info_get() { sed -n "s/^$2=//p" "$BACKUPS/$1/info" 2>/dev/null | sed -n 1p; }
+
+# Respalda en la Mac y quita del Kindle conectado los libros propios dados.
+# Solo se quita lo que quedó respaldado completo (mismo tamaño).
+remove_books() {
+  local id="$1" vol n stem bid dir f i cmds log="$CACHE/ultima-sesion.log" size key meta failed=0
+  shift
+  local -a bids=() files=() gone=()
+  vol="$(kindle_volume || true)"
+  cmds="$(mktemp "$CACHE/cmds.XXXXXX")"
+  echo "cd documents" >"$cmds"
+  for n in "$@"; do
+    stem="${n%.*}"
+    event quitar en-curso "$n" "respaldando"
+    if [ -z "$vol" ] && [ "$n" != "${n// /}" ]; then
+      event quitar fallo "$n" "nombre con espacios; quítalo desde el Kindle"
+      echo "  FALLO  $n (nombre con espacios; quítalo desde el Kindle)" >&2
+      failed=1
+      continue
+    fi
+    bid="$(date +%Y%m%d-%H%M%S)-$(slug "$stem" | cut -c1-48)"
+    dir="$BACKUPS/$bid"
+    rm -rf "$dir"
+    mkdir -p "$dir/sdr"
+    if [ -n "$vol" ]; then
+      cp -X "$vol/documents/$n" "$dir/$n" 2>/dev/null || true
+      sdr_files "$vol" "$stem" | while IFS= read -r f; do cp -X "$vol/documents/$stem.sdr/$f" "$dir/sdr/$f"; done
+    else
+      echo "get $n $dir/$n" >>"$cmds"
+      sdr_files "" "$stem" | while IFS= read -r f; do echo "get $stem.sdr/$f $dir/sdr/$f"; done >>"$cmds"
+    fi
+    bids+=("$bid")
+    files+=("$n")
+  done
+  [ ${#files[@]} -gt 0 ] || { rm -f "$cmds"; return 1; }
+  if [ -z "$vol" ]; then
+    echo "Respaldando ${#files[@]} libro(s) en la Mac..."
+    aft-mtp-cli -d Kindle -b -f "$cmds" >"$log" 2>&1 || true
+  fi
+  echo "cd documents" >"$cmds"
+  i=0
+  while [ "$i" -lt "${#files[@]}" ]; do
+    n="${files[$i]}"
+    stem="${n%.*}"
+    dir="$BACKUPS/${bids[$i]}"
+    size="$(listed_size "$id" "$n")"
+    if [ -f "$dir/$n" ] && [ "$(stat -f %z "$dir/$n")" = "$size" ]; then
+      # Ficha del respaldo: datos del libro si la app ya lo conoce; si no, del archivo.
+      key="$(awk -v s="$stem" 'FNR == 4 && $0 == s { f = FILENAME; sub(/.*\//, "", f); sub(/\.meta$/, "", f); print f; exit }' "$CACHE"/*.meta 2>/dev/null || true)"
+      if [ -n "$key" ]; then
+        meta="$(sed -n 1,3p "$CACHE/$key.meta")"
+        [ -s "$CACHE/$key.portada.jpg" ] && cp "$CACHE/$key.portada.jpg" "$dir/portada.jpg"
+      else
+        meta="$(ebook-meta "$dir/$n" --get-cover "$dir/portada-grande.jpg" 2>/dev/null || true)"
+        meta="$(printf '%s\n' "$meta" | sed -n 's/^Title *: *//p' | sed -n 1p)
+$(printf '%s\n' "$meta" | sed -n 's/^Author(s) *: *//p' | sed -n 1p | sed 's/ *\[.*$//')
+$(printf '%s\n' "$meta" | sed -n 's/^Published *: *//p' | grep -Eo '[0-9]{4}' | sed -n 1p || true)"
+        if [ -s "$dir/portada-grande.jpg" ]; then
+          sips -Z 360 -s format jpeg "$dir/portada-grande.jpg" --out "$dir/portada.jpg" >/dev/null 2>&1 || true
+        fi
+        rm -f "$dir/portada-grande.jpg"
+      fi
+      {
+        echo "kindle=$id"
+        echo "kindle_nombre=$(kindle_name "$id")"
+        echo "archivo=$n"
+        echo "bytes=$size"
+        echo "fecha=$(date '+%Y-%m-%d %H:%M:%S')"
+        echo "titulo=$(printf '%s\n' "$meta" | sed -n 1p)"
+        echo "autor=$(printf '%s\n' "$meta" | sed -n 2p)"
+        echo "anio=$(printf '%s\n' "$meta" | sed -n 3p)"
+      } >"$dir/info"
+      gone+=("$i")
+      event quitar en-curso "$n" "quitando del Kindle"
+      if [ -n "$vol" ]; then
+        rm -f "$vol/documents/$n"
+        rm -rf "$vol/documents/$stem.sdr"
+      else
+        echo "rm $n" >>"$cmds"
+        echo "rm $stem.sdr" >>"$cmds"
+      fi
+    else
+      rm -rf "$dir"
+      event quitar fallo "$n" "no pude respaldarlo; no se quitó"
+      echo "  FALLO  $n (no pude respaldarlo; no se quitó)" >&2
+      history_add "$id" quitado "$n" "" "" fallo
+      failed=1
+    fi
+    i=$((i + 1))
+  done
+  if [ -n "$vol" ]; then
+    sync
+    volume_listing "$vol" | save_listing "$id"
+  elif [ ${#gone[@]} -gt 0 ]; then
+    echo "lsext-r" >>"$cmds"
+    aft-mtp-cli -d Kindle -b -f "$cmds" >"$log" 2>&1 || true
+    if grep 'selected storage' "$log" >/dev/null; then
+      cp "$log" "$CACHE/lectura.log"
+      parse_lsext "$log" | save_listing "$id"
+    fi
+  fi
+  rm -f "$cmds"
+  for i in ${gone[@]+"${gone[@]}"}; do
+    n="${files[$i]}"
+    if [ -z "$(listed_size "$id" "$n")" ]; then
+      echo "  quitado  $n (respaldo ${bids[$i]})"
+      event quitar listo "$n" "${bids[$i]}"
+      history_add "$id" quitado "$n" "$(info_get "${bids[$i]}" titulo)" "${bids[$i]}"
+    else
+      echo "  FALLO  $n (sigue en el Kindle)" >&2
+      event quitar fallo "$n" "sigue en el Kindle"
+      history_add "$id" quitado "$n" "$(info_get "${bids[$i]}" titulo)" "${bids[$i]}" fallo
+      failed=1
+    fi
+  done
+  return "$failed"
+}
+
+# Devuelve al Kindle conectado libros respaldados, con su página y notas.
+restore_backups() {
+  local id="$1" vol bid dir n stem f cmds log="$CACHE/ultima-sesion.log" failed=0 i
+  shift
+  local -a ok=() files=()
+  vol="$(kindle_volume || true)"
+  cmds="$(mktemp "$CACHE/cmds.XXXXXX")"
+  echo "cd documents" >"$cmds"
+  for bid in "$@"; do
+    case "$bid" in */* | .* | "") die "respaldo no válido: $bid" ;; esac
+    dir="$BACKUPS/$bid"
+    n="$(info_get "$bid" archivo)"
+    stem="${n%.*}"
+    if [ -z "$n" ] || [ ! -f "$dir/$n" ]; then
+      event restaurar fallo "$bid" "el respaldo ya no existe"
+      failed=1
+      continue
+    fi
+    if [ -n "$(listed_size "$id" "$n")" ]; then
+      event restaurar fallo "$bid" "ya está en el Kindle"
+      echo "  FALLO  $n (ya está en el Kindle)" >&2
+      failed=1
+      continue
+    fi
+    event restaurar en-curso "$bid"
+    if [ -n "$vol" ]; then
+      cp -X "$dir/$n" "$vol/documents/$n"
+      rm -f "$vol/documents/._$n"
+      if [ -n "$(ls "$dir/sdr" 2>/dev/null)" ]; then
+        mkdir -p "$vol/documents/$stem.sdr"
+        cp -X "$dir/sdr"/* "$vol/documents/$stem.sdr/"
+        rm -f "$vol/documents/$stem.sdr"/._*
+        rm -f "$vol/documents/._$stem.sdr"
+      fi
+    else
+      echo "put $dir/$n" >>"$cmds"
+      if [ -n "$(ls "$dir/sdr" 2>/dev/null)" ]; then
+        echo "mkdir $stem.sdr" >>"$cmds"
+        echo "cd $stem.sdr" >>"$cmds"
+        for f in "$dir/sdr"/*; do echo "put $f" >>"$cmds"; done
+        echo "cd .." >>"$cmds"
+      fi
+    fi
+    ok+=("$bid")
+    files+=("$n")
+  done
+  if [ ${#ok[@]} -gt 0 ]; then
+    echo "Restaurando ${#ok[@]} libro(s) al Kindle..."
+    if [ -n "$vol" ]; then
+      sync
+      volume_listing "$vol" | save_listing "$id"
+    else
+      echo "lsext-r" >>"$cmds"
+      aft-mtp-cli -d Kindle -b -f "$cmds" >"$log" 2>&1 || true
+      if grep 'selected storage' "$log" >/dev/null; then
+        cp "$log" "$CACHE/lectura.log"
+        parse_lsext "$log" | save_listing "$id"
+      fi
+    fi
+  fi
+  rm -f "$cmds"
+  i=0
+  while [ "$i" -lt "${#ok[@]}" ]; do
+    bid="${ok[$i]}"
+    n="${files[$i]}"
+    if [ "$(listed_size "$id" "$n")" = "$(stat -f %z "$BACKUPS/$bid/$n")" ]; then
+      echo "  restaurado  $n"
+      event restaurar listo "$bid"
+      echo "restaurado=$(date '+%Y-%m-%d %H:%M:%S')" >>"$BACKUPS/$bid/info"
+      history_add "$id" restaurado "$n" "$(info_get "$bid" titulo)" "$bid"
+    else
+      echo "  FALLO  $n" >&2
+      event restaurar fallo "$bid" "no se confirmó en el Kindle"
+      history_add "$id" restaurado "$n" "$(info_get "$bid" titulo)" "$bid" fallo
+      failed=1
+    fi
+    i=$((i + 1))
+  done
+  return "$failed"
+}
+
+# Renglones "kindle" del catálogo para la app: lo que hay en el Kindle
+# conectado (o el último visto) con sus datos. $1: nombres sin extensión de los
+# libros de la carpeta, uno por renglón.
+print_kindle_catalog() {
+  local id file name size origin stem key title author year cover infolder
+  id="$(kindle_serial)"
+  local connected=1
+  if [ -z "$id" ]; then
+    connected=0
+    id="$(sed -n 1p "$CONFIG/ultimo" 2>/dev/null || true)"
+  fi
+  [ -n "$id" ] || return 0
+  file="$(listing_file "$id")"
+  printf 'kindle-info\t%s\t%s\t%s\t%s\n' "$id" "$(kindle_name "$id")" "$connected" \
+    "$(stat -f %m "$file" 2>/dev/null || echo 0)"
+  [ -e "$file" ] || return 0
+  while IFS="$(printf '\t')" read -r name size origin; do
+    stem="${name##*/}"
+    stem="${stem%.*}"
+    title=""
+    author=""
+    year=""
+    cover=""
+    infolder=0
+    if [ "$origin" = propio ]; then
+      key="$(awk -v s="$stem" 'FNR == 4 && $0 == s { f = FILENAME; sub(/.*\//, "", f); sub(/\.meta$/, "", f); print f; exit }' "$CACHE"/*.meta 2>/dev/null || true)"
+      if [ -n "$key" ]; then
+        title="$(sed -n 1p "$CACHE/$key.meta")"
+        author="$(sed -n 2p "$CACHE/$key.meta")"
+        year="$(sed -n 3p "$CACHE/$key.meta")"
+        [ -s "$CACHE/$key.portada.jpg" ] && cover="$CACHE/$key.portada.jpg"
+      fi
+      printf '%s\n' "$1" | grep -Fx -- "$stem" >/dev/null && infolder=1
+    else
+      key="$(asin_of "$name")"
+      [ -n "$key" ] && [ -s "$CACHE/amazon/$key.jpg" ] && cover="$CACHE/amazon/$key.jpg"
+    fi
+    printf 'kindle\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$size" "$origin" "$title" "$author" "$year" "$cover" "$infolder"
+  done <"$file"
+}
+
+# Nombre sin extensión que el script le da a un libro en el Kindle.
+book_stem() {
+  book_meta "$1" "$2" >/dev/null
+  sed -n 4p "$CACHE/$2.meta" 2>/dev/null | grep . || printf 'libro_%s\n' "$2"
+}
+
+kindle_name() {
+  sed -n 1p "$KINDLES/$1/nombre" 2>/dev/null || echo "Kindle $1"
+}
+
+# Nombre sin espacios ni acentos: aft-mtp-cli recibe los comandos como texto.
+# En el Kindle se muestra el título de los metadatos, no este nombre.
+slug() {
+  # iconv escribe los acentos como marcas sueltas (ñ -> ~n); se quitan antes.
+  printf '%s' "$1" | iconv -c -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null |
+    LC_ALL=C tr -d "'\`~^\"" | LC_ALL=C tr -cs 'A-Za-z0-9' '_' |
+    sed 's/^_*//; s/_*$//' | cut -c1-80 || true
+}
+
+# Carpeta de libros: KINDLE_SEND_DIR, la guardada con `carpeta`, o ~/Kindle.
+books_dir() {
+  if [ -n "${KINDLE_SEND_DIR:-}" ]; then
+    printf '%s\n' "$KINDLE_SEND_DIR"
+  elif [ -s "$CONFIG/carpeta" ]; then
+    sed -n 1p "$CONFIG/carpeta"
+  else
+    mkdir -p "$HOME/Kindle"
+    printf '%s\n' "$HOME/Kindle"
+  fi
+}
+
+# Imprime aprobado, bloqueado o pendiente para un SHA-256. Un veredicto de
+# antes del doble chequeo (sin línea registro=) cuenta como pendiente.
+verdict_of() {
+  local f="$CACHE/${1:0:16}.check"
+  if [ -e "$f" ] && grep '^registro=' "$f" >/dev/null; then
+    sed -n 's/^estado=//p' "$f"
+  else
+    echo pendiente
+  fi
+}
+
+# Refresca las firmas de ClamAV como mucho una vez al día.
+update_signatures() {
+  local stamp="$CLAMDB/.actualizado"
+  mkdir -p "$CLAMDB"
+  if [ -n "$(find "$stamp" -mtime -1 2>/dev/null)" ]; then
+    return
+  fi
+  # Si ya hay un ClamAV en la Mac con sus firmas, se parte de ellas y solo se
+  # baja lo nuevo.
+  if ! ls "$CLAMDB"/main.c?d >/dev/null 2>&1; then
+    for d in /opt/homebrew/var/lib/clamav /usr/local/var/lib/clamav; do
+      if ls "$d"/main.c?d >/dev/null 2>&1; then
+        echo "Usando las firmas que ya tenías de ClamAV ($d)..."
+        cp "$d"/*.c?d "$CLAMDB"/ 2>/dev/null || true
+        break
+      fi
+    done
+  fi
+  echo "Actualizando firmas de ClamAV..."
+  printf 'DatabaseMirror database.clamav.net\nDatabaseDirectory %s\n' "$CLAMDB" >"$CACHE/freshclam.conf"
+  if freshclam --config-file="$CACHE/freshclam.conf" --datadir="$CLAMDB" >"$CACHE/freshclam.log" 2>&1; then
+    touch "$stamp"
+  elif ls "$CLAMDB"/main.c?d >/dev/null 2>&1; then
+    echo "  aviso: no pude actualizar las firmas; uso las anteriores (ver $CACHE/freshclam.log)" >&2
+  else
+    die "no hay firmas de ClamAV y no pude descargarlas (ver $CACHE/freshclam.log)"
+  fi
+}
+
+# Imprime el veredicto del registro de malware de Team Cymru para un SHA-1.
+# NXDOMAIN es "no lo conocen"; cualquier otra cosa sin respuesta es un error.
+mhr_lookup() {
+  local out
+  out="$(dig +time=5 +tries=2 +noall +comments +answer "$1.malware.hash.cymru.com" TXT 2>/dev/null |
+    awk '/status:/ {s=$6; sub(",","",s)} /IN[ \t]+TXT/ {gsub("\"",""); pct=$NF} END {print s, pct}' || true)"
+  case "$out" in
+    NXDOMAIN*) echo "sin reportes" ;;
+    "NOERROR "?*) echo "detectado (${out#NOERROR }% de los antivirus)" ;;
+    *) echo "error (sin respuesta)" ;;
+  esac
+}
+
+# Imprime el veredicto de VirusTotal para un SHA-256 (solo consulta el hash).
+# La clave va por stdin para que no quede a la vista en la lista de procesos.
+vt_lookup() {
+  local sha="$1" body="$CACHE/vt.$1.json" code tries=0 mal sus
+  while :; do
+    code="$(printf 'header = "x-apikey: %s"\n' "$VT_KEY" |
+      curl -sS -m 30 -K - -o "$body" -w '%{http_code}' \
+        "https://www.virustotal.com/api/v3/files/$sha" 2>/dev/null || true)"
+    if [ "$code" != 429 ] || [ "$tries" -ge 2 ]; then
+      break
+    fi
+    tries=$((tries + 1))
+    sleep 61 # la API gratuita admite 4 consultas por minuto
+  done
+  case "$code" in
+    200)
+      mal="$(jq -r '.data.attributes.last_analysis_stats.malicious // "?"' "$body" 2>/dev/null || echo "?")"
+      sus="$(jq -r '.data.attributes.last_analysis_stats.suspicious // "?"' "$body" 2>/dev/null || echo "?")"
+      if [ "$mal" = 0 ] && [ "$sus" = 0 ]; then
+        echo limpio
+      elif [ "$mal" = "?" ] || [ "$sus" = "?" ]; then
+        echo "error (respuesta inesperada)"
+      else
+        echo "detectado ($mal maliciosos, $sus sospechosos)"
+      fi
+      ;;
+    404) echo desconocido ;;
+    *) echo "error (HTTP ${code:-sin respuesta})" ;;
+  esac
+  rm -f "$body"
+}
+
+# Revisa los índices dados de srcs/shas y guarda un veredicto por archivo.
+# Un error en cualquiera de los chequeos deja el libro pendiente, no aprobado.
+check() {
+  local i key line clam registro vt online detalle estado scan="$CACHE/scan" args=()
+  update_signatures
+  rm -rf "$scan"
+  mkdir -p "$scan"
+  # Enlaces con el hash como nombre: la salida de clamscan se lee sin depender
+  # de los caracteres del nombre original.
+  for i in "$@"; do
+    key="${shas[$i]:0:16}"
+    ln -sf "${srcs[$i]}" "$scan/$key"
+    args+=("$scan/$key")
+  done
+  echo "Revisando ${#args[@]} archivo(s) con ClamAV..."
+  clamscan --database="$CLAMDB" --no-summary "${args[@]}" >"$CACHE/clamscan.log" 2>&1 || true
+  for i in "$@"; do
+    key="${shas[$i]:0:16}"
+    line="$(grep -F -- "$scan/$key: " "$CACHE/clamscan.log" | sed -n 1p || true)"
+    case "$line" in
+      *": OK") clam=limpio ;;
+      *" FOUND") clam="infectado (${line##*: })" ;;
+      *) clam=error ;;
+    esac
+    registro="$(mhr_lookup "$(shasum -a 1 "${srcs[$i]}" | cut -c1-40)")"
+    detalle="clamav: $clam; registro en línea: $registro"
+    if [ -n "$VT_KEY" ]; then
+      vt="$(vt_lookup "${shas[$i]}")"
+      detalle="$detalle; virustotal: $vt"
+    else
+      vt="omitido (sin API key)"
+    fi
+    estado=aprobado
+    case "$clam" in
+      limpio) ;;
+      error) estado=pendiente ;;
+      *) estado=bloqueado ;;
+    esac
+    for online in "$registro" "$vt"; do
+      case "$online" in
+        detectado*) estado=bloqueado ;;
+        error*) if [ "$estado" != bloqueado ]; then estado=pendiente; fi ;;
+      esac
+    done
+    printf '  %-10s %s  [%s]\n' "$estado" "$(basename "${srcs[$i]}")" "$detalle"
+    if [ "$estado" != pendiente ]; then
+      printf 'estado=%s\nclamav=%s\nregistro=%s\nvirustotal=%s\nsha256=%s\narchivo=%s\nfecha=%s\n' \
+        "$estado" "$clam" "$registro" "$vt" "${shas[$i]}" "${srcs[$i]}" "$(date '+%Y-%m-%d %H:%M:%S')" >"$CACHE/$key.check.tmp"
+      mv "$CACHE/$key.check.tmp" "$CACHE/$key.check"
+    fi
+  done
+  rm -rf "$scan"
+}
+
+# Imprime el volumen de un Kindle montado como disco USB (modelos anteriores a
+# MTP: Paperwhite 1-4, Basic hasta 10a gen., Voyage, Oasis, Touch, Keyboard...).
+kindle_volume() {
+  local v
+  for v in /Volumes/*; do
+    if [ -d "$v/documents" ] && [ -d "$v/system" ]; then
+      printf '%s\n' "$v"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Formato para un Kindle en disco USB según su firmware (system/version.txt):
+# AZW3 llegó con la 3.4 (Keyboard) y la 4.1 (Kindle 4); antes, solo MOBI.
+volume_format() {
+  local ver major minor
+  ver="$(grep -Eo '[0-9]+\.[0-9]+' "$1/system/version.txt" 2>/dev/null | sed -n 1p || true)"
+  major="${ver%%.*}"
+  minor="${ver#*.}"
+  if [ -z "$ver" ] || [ "$major" -ge 5 ] ||
+    { [ "$major" -eq 3 ] && [ "$minor" -ge 4 ]; } ||
+    { [ "$major" -eq 4 ] && [ "$minor" -ge 1 ]; }; then
+    echo azw3
+  else
+    echo mobi
+  fi
+}
+
+# Título, autor y año del libro (un renglón cada uno) y miniatura de la
+# portada en la caché; se calculan una vez por libro.
+book_meta() {
+  local src="$1" key="$2" meta="$CACHE/$2.meta" thumb="$CACHE/$2.portada.jpg" out tmp
+  if [ ! -e "$meta" ]; then
+    tmp="$CACHE/$key.meta-cover.jpg"
+    rm -f "$tmp"
+    out="$(ebook-meta "$src" --get-cover "$tmp" 2>/dev/null || true)"
+    # Si ebook-meta falló no se guarda nada: se reintenta en la siguiente vuelta.
+    if ! printf '%s\n' "$out" | grep '^Title' >/dev/null; then
+      rm -f "$tmp"
+      printf '\n\n\n'
+      return
+    fi
+    if [ -s "$tmp" ]; then
+      sips -Z 360 -s format jpeg "$tmp" --out "$thumb" >/dev/null 2>&1 || true
+    fi
+    rm -f "$tmp"
+    {
+      printf '%s\n' "$out" | sed -n 's/^Title *: *//p' | sed -n 1p
+      printf '%s\n' "$out" | sed -n 's/^Author(s) *: *//p' | sed -n 1p | sed 's/ *\[.*$//'
+      # Siempre un renglón, aunque no haya año: el cuarto es el nombre en el Kindle.
+      printf '%s\n' "$(printf '%s\n' "$out" | sed -n 's/^Published *: *//p' | grep -Eo '[0-9]{4}' | sed -n 1p || true)"
+    } >"$meta.tmp"
+    mv "$meta.tmp" "$meta"
+  fi
+  # Cuarto renglón: el nombre que el libro lleva en el Kindle (sin extensión),
+  # para reconocerlo ahí aunque ya no esté en la carpeta.
+  if [ "$(wc -l <"$meta" | tr -d ' ')" -lt 4 ]; then
+    out="$(slug "$(sed -n 1p "$meta") - $(sed -n 2p "$meta")")"
+    printf '%s\n' "${out:-libro_$key}" >>"$meta"
+  fi
+  # Sin tabuladores: el renglón de --tsv los usa como separador.
+  sed -n 1,3p "$meta" | tr '\t' ' '
+}
+
+# Deja en la caché el archivo listo para el Kindle e imprime su ruta. El
+# formato es azw3 (todos los modelos actuales) o mobi (Kindle 1, 2 y DX).
+prepare() {
+  local src="$1" key="$2" fmt="${3:-azw3}" dir="$CACHE/$2" ext meta title author name f tmp cover
+  if [ "$fmt" = mobi ]; then
+    dir="$CACHE/$key-mobi"
+  fi
+  for f in "$dir"/*; do
+    if [ -e "$f" ]; then
+      printf '%s\n' "$f"
+      return
+    fi
+  done
+  ext="$(printf '%s' "${src##*.}" | tr '[:upper:]' '[:lower:]')"
+  meta="$(ebook-meta "$src" 2>/dev/null || true)"
+  title="$(printf '%s\n' "$meta" | sed -n 's/^Title *: *//p' | sed -n 1p)"
+  author="$(printf '%s\n' "$meta" | sed -n 's/^Author(s) *: *//p' | sed -n 1p | sed 's/ *\[.*$//')"
+  name="$(slug "$title - $author")"
+  [ -n "$name" ] || name="libro_$key"
+  case "$fmt:$ext" in
+    azw3:azw3 | azw3:kfx | *:azw | *:mobi | *:pdf | *:txt)
+      mkdir -p "$dir"
+      cp "$src" "$dir/$name.$ext"
+      ;;
+    *)
+      echo "Convirtiendo $(basename "$src") a $(printf '%s' "$fmt" | tr a-z A-Z)..." >&2
+      ext="$fmt"
+      tmp="$CACHE/$key.tmp.$ext"
+      # La portada se pasa explícita: a veces ebook-convert toma otra imagen
+      # del EPUB (en un libro tomó un ícono de 34x34).
+      cover="$CACHE/$key.cover.jpg"
+      rm -f "$cover"
+      ebook-meta "$src" --get-cover "$cover" >/dev/null 2>&1 || true
+      if [ -s "$cover" ]; then
+        set -- --cover "$cover"
+      else
+        set --
+      fi
+      if ! ebook-convert "$src" "$tmp" "$@" >"$dir.log" 2>&1; then
+        rm -f "$tmp" "$cover"
+        die "falló la conversión de $src (ver $dir.log)"
+      fi
+      rm -f "$cover"
+      # Calibre marca el libro como de tienda (EXTH 501 = EBOK) y el Kindle
+      # busca la portada en Amazon con un ASIN inventado. Como documento
+      # personal (PDOC) la toma del propio archivo. Mismo largo: no se mueve
+      # ningún desplazamiento del archivo.
+      if [ "$ext" = azw3 ] || [ "$ext" = mobi ]; then
+        LC_ALL=C perl -0777 -pi -e 's/\x00\x00\x01\xF5\x00\x00\x00\x0CEBOK/\x00\x00\x01\xF5\x00\x00\x00\x0CPDOC/' "$tmp"
+      fi
+      mkdir -p "$dir"
+      mv "$tmp" "$dir/$name.$ext"
+      ;;
+  esac
+  printf '%s\n' "$dir/$name.$ext"
+}
+
+mode=enviar
+cat=0
+case "${1:-}" in
+  -h | --help)
+    sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 0
+    ;;
+  conectado)
+    id="$(kindle_serial)"
+    if [ -n "$id" ]; then
+      kindle_register "$id"
+      echo "conectado: $(kindle_name "$id")"
+      exit 0
+    fi
+    echo desconectado
+    exit 1
+    ;;
+  kindles)
+    current="$(kindle_serial)"
+    found=0
+    for d in "$KINDLES"/*/; do
+      [ -d "$d" ] || continue
+      found=1
+      id="$(basename "$d")"
+      count="$(awk -F'\t' '$3 != "amazon"' "$(listing_file "$id")" 2>/dev/null | grep -c . || true)"
+      printf '%-24s %-20s %s libro(s)%s\n' "$(kindle_name "$id")" "$id" "${count:-?}" \
+        "$([ "$id" = "$current" ] && echo '  (conectado)' || true)"
+    done
+    [ "$found" -eq 1 ] || echo "Aún no se ha conectado ningún Kindle."
+    exit 0
+    ;;
+  nombre)
+    id="$(kindle_serial)"
+    [ -n "$id" ] || die "conecta el Kindle que quieres nombrar"
+    kindle_register "$id"
+    if [ $# -ge 2 ]; then
+      name="$(printf '%s' "$2" | tr -d '\t\n')"
+      [ -n "$name" ] || die "el nombre no puede quedar vacío"
+      printf '%s\n' "$name" >"$KINDLES/$id/nombre"
+    fi
+    kindle_name "$id"
+    exit 0
+    ;;
+  requisitos)
+    # Un renglón por pieza: nombre y estado (ok, falta o sin-firmas).
+    # Calibre: estado y dónde está (para mostrarlo en el asistente).
+    if command -v ebook-convert >/dev/null && command -v ebook-meta >/dev/null; then
+      printf 'calibre\tok\t%s\n' "$(dirname "$(dirname "$(dirname "$(readlink -f "$(command -v ebook-convert)")")")")"
+    else
+      printf 'calibre\tfalta\n'
+    fi
+    if ! command -v clamscan >/dev/null || ! command -v freshclam >/dev/null; then
+      printf 'antivirus\tfalta\n'
+    elif ls "$CLAMDB"/main.c?d >/dev/null 2>&1 && ls "$CLAMDB"/daily.c?d >/dev/null 2>&1; then
+      printf 'antivirus\tok\n'
+    else
+      printf 'antivirus\tsin-firmas\n'
+    fi
+    printf 'mtp\t%s\n' "$(command -v aft-mtp-cli >/dev/null && echo ok || echo falta)"
+    exit 0
+    ;;
+  firmas)
+    command -v freshclam >/dev/null || die "falta el antivirus (freshclam)"
+    mkdir -p "$CLAMDB"
+    rm -f "$CLAMDB/.actualizado"
+    echo "Descargando las firmas del antivirus (unos 110 MB la primera vez)..."
+    update_signatures
+    ls "$CLAMDB"/main.c?d >/dev/null 2>&1 || die "no pude descargar las firmas (ver $CACHE/freshclam.log)"
+    echo "Firmas del antivirus al día."
+    exit 0
+    ;;
+  instalar-calibre)
+    # Sin Homebrew: la imagen oficial, y solo si trae la firma del autor de
+    # Calibre y la notarización de Apple. Va a /Applications o, sin permiso
+    # de escritura, a ~/Applications.
+    dest="${KINDLE_SEND_CALIBRE_DEST:-/Applications}"
+    [ -w "$dest" ] || dest="$HOME/Applications"
+    mkdir -p "$dest" "$CACHE"
+    url="https://calibre-ebook.com/dist/osx"
+    dmg="$CACHE/calibre.dmg"
+    total="$(curl -sIL "$url" | awk 'tolower($1) == "content-length:" { n = $2 } END { gsub(/\r/, "", n); print n + 0 }')"
+    echo "Descargando Calibre de calibre-ebook.com ($((total / 1048576)) MB)..."
+    rm -f "$dmg"
+    curl -fsL --retry 2 -o "$dmg" "$url" &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 2
+      if [ "$total" -gt 0 ] && [ -e "$dmg" ]; then
+        echo "Descargando Calibre... $(($(stat -f %z "$dmg") * 100 / total))%"
+      fi
+    done
+    wait "$pid" || die "no pude descargar Calibre; revisa tu conexión"
+    mnt="$(mktemp -d "$CACHE/calibre-vol.XXXXXX")"
+    hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$dmg" >/dev/null || die "la descarga de Calibre está dañada"
+    team="$(codesign -dv "$mnt/calibre.app" 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+    if [ "$team" != "$CALIBRE_TEAM" ] || ! spctl --assess --type execute "$mnt/calibre.app" 2>/dev/null; then
+      hdiutil detach "$mnt" >/dev/null 2>&1 || true
+      rm -f "$dmg"
+      die "la descarga no trae la firma del autor de Calibre; no se instaló"
+    fi
+    echo "Firma verificada (Kovid Goyal, notarizado por Apple). Instalando en $dest..."
+    rm -rf "$dest/calibre.app.nuevo"
+    ditto "$mnt/calibre.app" "$dest/calibre.app.nuevo"
+    hdiutil detach "$mnt" >/dev/null 2>&1 || true
+    rm -rf "$mnt" "$dmg" "$dest/calibre.app"
+    mv "$dest/calibre.app.nuevo" "$dest/calibre.app"
+    echo "Calibre $(defaults read "$dest/calibre.app/Contents/Info" CFBundleShortVersionString 2>/dev/null) instalado en $dest."
+    exit 0
+    ;;
+  carpeta)
+    if [ $# -ge 2 ]; then
+      [ -d "$2" ] || die "no es una carpeta: $2"
+      mkdir -p "$CONFIG"
+      realpath "$2" >"$CONFIG/carpeta"
+    fi
+    books_dir
+    exit 0
+    ;;
+  revisar | estado)
+    mode="$1"
+    shift
+    ;;
+  catalogo)
+    mode=estado
+    cat=1
+    shift
+    ;;
+  sanar)
+    # Se revisan todos los libros conocidos (los que tienen veredicto); los
+    # candidatos se eligen más abajo, con el contenido del Kindle a la vista.
+    mode=sanar
+    known=()
+    # Los libros de la carpeta actual y los revisados en otra parte que sigan
+    # existiendo (sin repetir: un libro movido aparece una vez).
+    for src in "$(books_dir)"/*.epub; do
+      [ -f "$src" ] && known+=("$(realpath "$src")")
+    done
+    for f in "$CACHE"/*.check; do
+      [ -e "$f" ] || continue
+      src="$(sed -n 's/^archivo=//p' "$f")"
+      [ -f "$src" ] || continue
+      case " ${known[*]-} " in *" $src "*) continue ;; esac
+      known+=("$src")
+    done
+    [ ${#known[@]} -gt 0 ] || {
+      echo "Nada que sanar en este Kindle."
+      exit 0
+    }
+    set -- "${known[@]}"
+    ;;
+  contenido)
+    shift
+    id="$(kindle_serial)"
+    if [ "${1:-}" = --leer ]; then
+      [ -n "$id" ] || die "conecta el Kindle"
+      kindle_register "$id"
+      mkdir -p "$CACHE"
+      read_kindle "$id" || die "no pude leer el Kindle; desbloquéalo y vuelve a conectarlo"
+    fi
+    [ -n "$id" ] || id="$(sed -n 1p "$CONFIG/ultimo" 2>/dev/null || true)"
+    [ -n "$id" ] && [ -e "$(listing_file "$id")" ] && cat "$(listing_file "$id")"
+    exit 0
+    ;;
+  aplicar | borrar)
+    # Un plan completo en una sola visita al Kindle: primero se respalda y quita,
+    # luego se restaura y al final se envía (el envío expulsa los Kindle de
+    # disco). `borrar <nombre>...` es lo mismo que aplicar --quitar.
+    cmd="$1"
+    shift
+    sends=()
+    removes=()
+    restores=()
+    if [ "$cmd" = borrar ]; then
+      removes=("$@")
+    else
+      while [ $# -gt 0 ]; do
+        [ $# -ge 2 ] || die "falta el valor de $1"
+        case "$1" in
+          --enviar) sends+=("$2") ;;
+          --quitar) removes+=("$2") ;;
+          --restaurar) restores+=("$2") ;;
+          *) die "opción desconocida: $1" ;;
+        esac
+        shift 2
+      done
+    fi
+    [ $((${#sends[@]} + ${#removes[@]} + ${#restores[@]})) -gt 0 ] || die "el plan está vacío"
+    [ ${#removes[@]} -eq 0 ] || check_names "${removes[@]}"
+    id="$(kindle_serial)"
+    [ -n "$id" ] || die "conecta el Kindle"
+    kindle_register "$id"
+    mkdir -p "$CACHE" "$BACKUPS"
+    echo "Kindle: $(kindle_name "$id")"
+    read_kindle "$id" || die "no pude leer el Kindle; desbloquéalo y vuelve a intentar"
+    failed=0
+    if [ ${#removes[@]} -gt 0 ]; then
+      for n in "${removes[@]}"; do
+        if [ "$(awk -F'\t' -v n="$n" '$1 == n { print $3; exit }' "$(listing_file "$id")")" != propio ]; then
+          event quitar fallo "$n" "no está en el Kindle o es de Amazon"
+          die "no está en el Kindle o es de Amazon (solo lectura): $n"
+        fi
+      done
+      remove_books "$id" "${removes[@]}" || failed=1
+    fi
+    if [ ${#restores[@]} -gt 0 ]; then
+      restore_backups "$id" "${restores[@]}" || failed=1
+    fi
+    if [ ${#sends[@]} -gt 0 ]; then
+      "$0" "${sends[@]}" || failed=1
+    else
+      vol="$(kindle_volume || true)"
+      if [ -n "$vol" ] && ! diskutil eject "$vol" >/dev/null 2>&1; then
+        echo "  aviso: no pude expulsar $vol; expúlsalo desde Finder antes de desconectar" >&2
+      fi
+    fi
+    [ "$failed" -eq 0 ] || die "parte del plan no se pudo aplicar (detalle arriba)"
+    echo "Listo. Ya puedes desconectar el Kindle."
+    exit 0
+    ;;
+  historial)
+    [ -e "$HISTORY" ] && tail -r "$HISTORY"
+    exit 0
+    ;;
+  respaldos)
+    # id, fecha, Kindle, archivo, título, autor, año, bytes, portada, restaurado
+    for d in $(ls -r "$BACKUPS" 2>/dev/null); do
+      [ -e "$BACKUPS/$d/info" ] || continue
+      cover=""
+      [ -s "$BACKUPS/$d/portada.jpg" ] && cover="$BACKUPS/$d/portada.jpg"
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$d" "$(info_get "$d" fecha)" "$(info_get "$d" kindle_nombre)" \
+        "$(info_get "$d" archivo)" "$(info_get "$d" titulo)" "$(info_get "$d" autor)" "$(info_get "$d" anio)" \
+        "$(($(du -sk "$BACKUPS/$d" | cut -f1) * 1024))" "$cover" "$(sed -n 's/^restaurado=//p' "$BACKUPS/$d/info" | tail -1)"
+    done
+    exit 0
+    ;;
+  respaldo-borrar)
+    shift
+    [ $# -gt 0 ] || die "indica qué respaldos eliminar"
+    for d in "$@"; do
+      case "$d" in */* | .* | "") die "respaldo no válido: $d" ;; esac
+      [ -d "$BACKUPS/$d" ] || continue
+      kid="$(info_get "$d" kindle)"
+      history_add "${kid:-?}" respaldo-eliminado "$(info_get "$d" archivo)" "$(info_get "$d" titulo)" "$d"
+      rm -rf "${BACKUPS:?}/$d"
+      echo "  eliminado $d"
+    done
+    exit 0
+    ;;
+esac
+tsv="$cat"
+if [ "$mode" = estado ] && [ "${1:-}" = --tsv ]; then
+  tsv=1
+  shift
+fi
+
+for tool in ebook-convert ebook-meta aft-mtp-cli clamscan freshclam dig; do
+  command -v "$tool" >/dev/null ||
+    die "falta $tool; abre Kindle 4 All para instalar lo que haga falta"
+done
+case "$CACHE" in
+  *[[:space:]]*) die "la ruta de caché no puede tener espacios: $CACHE" ;;
+esac
+mkdir -p "$CACHE"
+
+VT_KEY="${VT_API_KEY:-}"
+if [ -z "$VT_KEY" ]; then
+  VT_KEY="$(security find-generic-password -s kindle-send-virustotal -w 2>/dev/null || true)"
+fi
+# jq solo hace falta para VirusTotal (macOS lo trae desde la versión 15).
+if [ -n "$VT_KEY" ] && ! command -v jq >/dev/null; then
+  echo "  aviso: sin jq no se consulta VirusTotal" >&2
+  VT_KEY=""
+fi
+
+explicit=1
+if [ $# -eq 0 ]; then
+  explicit=0
+  dir="$(books_dir)"
+  set -- "$dir"/*.epub
+  if [ ! -e "$1" ]; then
+    if [ "$mode" = enviar ]; then
+      die "no hay .epub en $dir"
+    fi
+    if [ "$cat" -eq 1 ]; then
+      print_kindle_catalog ""
+    elif [ "$tsv" -eq 0 ]; then
+      echo "No hay .epub en $dir."
+    fi
+    exit 0
+  fi
+fi
+
+srcs=()
+shas=()
+for src in "$@"; do
+  [ -f "$src" ] || die "no existe: $src"
+  srcs+=("$(realpath "$src")")
+  shas+=("$(shasum -a 256 "$src" | cut -c1-64)")
+  # El veredicto va por contenido (SHA-256); si el libro se movió de carpeta,
+  # la ficha se actualiza para que apunte a donde está ahora.
+  check_file="$CACHE/${shas[${#shas[@]} - 1]:0:16}.check"
+  if [ -e "$check_file" ] && [ "$(sed -n 's/^archivo=//p' "$check_file")" != "${srcs[${#srcs[@]} - 1]}" ]; then
+    { grep -v '^archivo=' "$check_file"; echo "archivo=${srcs[${#srcs[@]} - 1]}"; } >"$check_file.tmp"
+    mv "$check_file.tmp" "$check_file"
+  fi
+done
+
+# Kindle de referencia para "enviado": al enviar, el conectado (se espera a
+# que aparezca); en estado, el conectado o el último que se conectó.
+target=""
+if [ "$mode" = enviar ] || [ "$mode" = sanar ]; then
+  if [ -z "$(kindle_serial)" ]; then
+    echo "Conecta el Kindle por USB y déjalo desbloqueado (espero hasta ${WAIT_SECS}s)..."
+    waited=0
+    until [ -n "$(kindle_serial)" ]; do
+      [ "$waited" -lt "$WAIT_SECS" ] || die "no apareció ningún Kindle"
+      sleep 2
+      waited=$((waited + 2))
+    done
+    sleep 3 # que termine de enumerar antes de abrir la sesión
+  fi
+  target="$(kindle_serial)"
+  [ -n "$target" ] || die "el Kindle se desconectó"
+  kindle_register "$target"
+  echo "Kindle: $(kindle_name "$target")"
+  # Lo que ya tiene se lee del propio Kindle, no de un registro local.
+  read_kindle "$target" || true
+elif [ "$mode" = estado ]; then
+  target="$(kindle_serial)"
+  if [ -n "$target" ]; then
+    kindle_register "$target"
+  else
+    target="$(sed -n 1p "$CONFIG/ultimo" 2>/dev/null || true)"
+  fi
+fi
+
+if [ "$mode" = estado ]; then
+  stems=""
+  i=0
+  while [ "$i" -lt "${#srcs[@]}" ]; do
+    key="${shas[$i]:0:16}"
+    sent=""
+    stem="$(book_stem "${srcs[$i]}" "$key")"
+    stems="$stems$stem
+"
+    there="$(on_kindle "$target" "$stem")"
+    if [ -n "$there" ]; then
+      sent="  (en el Kindle)"
+    fi
+    if [ "$tsv" -eq 1 ]; then
+      meta="$(book_meta "${srcs[$i]}" "$key")"
+      thumb=""
+      [ -s "$CACHE/$key.portada.jpg" ] && thumb="$CACHE/$key.portada.jpg"
+      [ "$cat" -eq 1 ] && printf 'mac\t'
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(verdict_of "${shas[$i]}")" "${sent:+1}" \
+        "$(sed -n 's/^clamav=//p' "$CACHE/$key.check" 2>/dev/null || true)" \
+        "$(sed -n 's/^registro=//p' "$CACHE/$key.check" 2>/dev/null || true)" "${srcs[$i]}" \
+        "$(printf '%s\n' "$meta" | sed -n 1p)" "$(printf '%s\n' "$meta" | sed -n 2p)" \
+        "$(printf '%s\n' "$meta" | sed -n 3p)" "$thumb" "$(printf '%s' "$there" | cut -f1)"
+    else
+      printf '%-10s %s%s\n' "$(verdict_of "${shas[$i]}")" "$(basename "${srcs[$i]}")" "$sent"
+    fi
+    i=$((i + 1))
+  done
+  [ "$cat" -eq 1 ] && print_kindle_catalog "$stems"
+  exit 0
+fi
+
+# Candidatos: al revisar sin argumentos, los que no tienen veredicto; al
+# enviar sin argumentos, los que no están en el Kindle; al sanar, los que están
+# en el Kindle con otro tamaño que la versión ya preparada en la caché (la de
+# antes del arreglo de portadas, por ejemplo). Con argumentos, todos.
+todo=()
+i=0
+while [ "$i" -lt "${#srcs[@]}" ]; do
+  key="${shas[$i]:0:16}"
+  if [ "$mode" = sanar ]; then
+    there="$(on_kindle "$target" "$(book_stem "${srcs[$i]}" "$key")")"
+    if [ -n "$there" ]; then
+      name="$(printf '%s' "$there" | cut -f1)"
+      ready="$CACHE/$key/$name"
+      [ "${name##*.}" = mobi ] && ready="$CACHE/$key-mobi/$name"
+      if [ -f "$ready" ] && [ "$(stat -f %z "$ready")" != "$(printf '%s' "$there" | cut -f2)" ]; then
+        todo+=("$i")
+      fi
+    fi
+  elif [ "$explicit" -eq 1 ]; then
+    todo+=("$i")
+  elif [ "$mode" = revisar ] && [ "$(verdict_of "${shas[$i]}")" = pendiente ]; then
+    todo+=("$i")
+  elif [ "$mode" = enviar ] && [ -z "$(on_kindle "$target" "$(book_stem "${srcs[$i]}" "$key")")" ]; then
+    todo+=("$i")
+  fi
+  i=$((i + 1))
+done
+
+if [ "$mode" = revisar ]; then
+  if [ ${#todo[@]} -eq 0 ]; then
+    echo "Nada pendiente de revisar."
+    exit 0
+  fi
+  check "${todo[@]}"
+  exit 0
+fi
+
+if [ ${#todo[@]} -eq 0 ]; then
+  if [ "$mode" = sanar ]; then
+    echo "Nada que sanar en este Kindle."
+  else
+    echo "Nada nuevo que enviar a este Kindle."
+  fi
+  exit 0
+fi
+if [ "$mode" = sanar ]; then
+  echo "Sanando ${#todo[@]} libro(s) con versión vieja..."
+fi
+
+pending=()
+for i in "${todo[@]}"; do
+  if [ "$(verdict_of "${shas[$i]}")" = pendiente ]; then
+    pending+=("$i")
+  fi
+done
+if [ ${#pending[@]} -gt 0 ]; then
+  check "${pending[@]}"
+fi
+
+approved=()
+skipped=0
+for i in "${todo[@]}"; do
+  verdict="$(verdict_of "${shas[$i]}")"
+  if [ "$verdict" != aprobado ]; then
+    event enviar fallo "${srcs[$i]}" "no pasó la revisión ($verdict)"
+    echo "  no se envía ($verdict): $(basename "${srcs[$i]}")" >&2
+    skipped=$((skipped + 1))
+    continue
+  fi
+  approved+=("$i")
+  event enviar en-curso "${srcs[$i]}"
+done
+if [ ${#approved[@]} -eq 0 ]; then
+  die "ningún libro pasó la revisión; no se envía nada"
+fi
+
+# Prepara los aprobados en el formato dado y llena keys, names, sizes y readys.
+prepare_all() {
+  local i ready
+  keys=()
+  names=()
+  sizes=()
+  readys=()
+  for i in "${approved[@]}"; do
+    ready="$(prepare "${srcs[$i]}" "${shas[$i]:0:16}" "$1")"
+    readys+=("$ready")
+    keys+=("${shas[$i]:0:16}")
+    names+=("$(basename "$ready")")
+    sizes+=("$(stat -f %z "$ready")")
+  done
+}
+
+# Los Kindle desde 2021 (Paperwhite 5, Basic 11a gen., Scribe, Colorsoft) usan
+# MTP; los anteriores se montan como disco. Si no hay disco se intenta MTP, y
+# si el Kindle no tiene interfaz MTP se espera a que se monte.
+log="$CACHE/ultima-sesion.log"
+vol="$(kindle_volume || true)"
+if [ -z "$vol" ]; then
+  prepare_all azw3
+  cmds="$(mktemp "$CACHE/cmds.XXXXXX")"
+  trap 'rm -f "$cmds"' EXIT
+  {
+    echo "cd documents"
+    for ready in "${readys[@]}"; do
+      # Al sanar se borra antes la copia vieja, que tiene el mismo nombre.
+      if [ "$mode" = sanar ]; then
+        echo "rm $(basename "$ready")"
+      fi
+      echo "put $ready"
+    done
+    echo "lsext-r"
+  } >"$cmds"
+  echo "Enviando ${#names[@]} archivo(s) al Kindle (MTP)..."
+  aft-mtp-cli -d Kindle -b -f "$cmds" >"$log" 2>&1 || true
+  # aft-mtp-cli avisa "no interface descriptor found" aun cuando luego abre la
+  # sesión; sin "selected storage" no hubo sesión MTP.
+  if ! grep 'selected storage' "$log" >/dev/null; then
+    echo "El Kindle no usa MTP; espero a que aparezca como disco..."
+    waited=0
+    until vol="$(kindle_volume)"; do
+      [ "$waited" -lt 30 ] ||
+        die "el Kindle no respondió por MTP ni apareció como disco; desbloquéalo y vuelve a conectarlo (detalle en $log)"
+      sleep 2
+      waited=$((waited + 2))
+    done
+  fi
+fi
+
+failed=0
+if [ -n "$vol" ]; then
+  fmt="$(volume_format "$vol")"
+  prepare_all "$fmt"
+  echo "Enviando ${#names[@]} archivo(s) al Kindle (disco $vol, $(printf '%s' "$fmt" | tr a-z A-Z))..."
+  : >"$log"
+  i=0
+  while [ "$i" -lt "${#names[@]}" ]; do
+    cp -X "${readys[$i]}" "$vol/documents/${names[$i]}" 2>>"$log" || true
+    # macOS deja en FAT un ._ con sus atributos, que el Kindle lista como libro.
+    rm -f "$vol/documents/._${names[$i]}"
+    i=$((i + 1))
+  done
+  sync
+fi
+
+# aft-mtp-cli no devuelve error por comando; se confirma nombre y tamaño contra
+# el lsext final (columnas: id, almacenamiento, formato, bytes, fecha, nombre).
+# En disco se compara el tamaño del archivo copiado.
+i=0
+while [ "$i" -lt "${#names[@]}" ]; do
+  if [ -n "$vol" ]; then
+    [ "$(stat -f %z "$vol/documents/${names[$i]}" 2>/dev/null || true)" = "${sizes[$i]}" ] && ok=1 || ok=0
+  else
+    awk -v n="${names[$i]}" -v s="${sizes[$i]}" \
+      '$NF == n && $4 == s { ok = 1 } END { exit !ok }' "$log" && ok=1 || ok=0
+  fi
+  src="${srcs[${approved[$i]}]}"
+  action=enviado
+  [ "$mode" = sanar ] && action=sanado
+  if [ "$ok" -eq 1 ]; then
+    echo "  ok     ${names[$i]}"
+    event enviar listo "$src"
+    history_add "$target" "$action" "${names[$i]}" "$(book_meta "$src" "${keys[$i]}" | sed -n 1p)"
+  else
+    echo "  FALLO  ${names[$i]}" >&2
+    event enviar fallo "$src" "no se confirmó en el Kindle"
+    history_add "$target" "$action" "${names[$i]}" "$(book_meta "$src" "${keys[$i]}" | sed -n 1p)" "" fallo
+    failed=1
+  fi
+  i=$((i + 1))
+done
+# La lectura del Kindle se renueva con lo que quedó después del envío.
+if [ -n "$vol" ]; then
+  volume_listing "$vol" | save_listing "$target"
+else
+  cp "$log" "$CACHE/lectura.log"
+  parse_lsext "$log" | save_listing "$target"
+fi
+# En disco hay que expulsar: el Kindle no indexa los libros hasta salir del
+# modo USB, y desconectarlo sin expulsar puede dañar los archivos.
+if [ -n "$vol" ] && ! diskutil eject "$vol" >>"$log" 2>&1; then
+  echo "  aviso: no pude expulsar $vol; expúlsalo desde Finder antes de desconectar" >&2
+fi
+[ "$failed" -eq 0 ] || die "no pude confirmar todos los archivos en el Kindle (detalle en $log)"
+if [ "$skipped" -gt 0 ]; then
+  die "enviados ${#names[@]}; $skipped no pasaron la revisión y se quedaron fuera"
+fi
+echo "Listo. Ya puedes desconectar el Kindle; los libros aparecen en la biblioteca."

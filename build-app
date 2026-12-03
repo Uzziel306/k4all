@@ -1,0 +1,50 @@
+#!/bin/bash
+# Compila "build/Kindle 4 All.app": la ventana (app/*.swift), el lector
+# (app/lector: foliate-js y su página), el ícono (app/icono/AppIcon.icns, se
+# rehace con app/icono/generar.swift), el antivirus y aft-mtp-cli empacados
+# (empacar-herramientas) y una copia del script kindle-send. Hay que volver a
+# correrlo si cambia el script.
+#   --instalar  además la copia a /Applications (cierra la que esté abierta)
+#   --dmg       además arma build/Kindle-4-All.dmg (y su .sha256) para compartir
+set -euo pipefail
+cd "$(dirname "$0")"
+
+app="build/Kindle 4 All.app"
+rm -rf "$app" build/KindleSend.app
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos14.0" \
+  app/*.swift -o "$app/Contents/MacOS/KindleSend"
+cp app/Info.plist "$app/Contents/Info.plist"
+cp kindle-send "$app/Contents/Resources/kindle-send"
+cp app/icono/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+ditto app/lector "$app/Contents/Resources/lector"
+./empacar-herramientas "$app"
+# Certificado con que ClamAV 1.5 verifica la firma de sus bases.
+ditto "$(brew --prefix)/etc/clamav/certs" "$app/Contents/Resources/clamav-certs"
+codesign --force --sign - "$app" >/dev/null 2>&1
+echo "Listo: $PWD/$app"
+
+for opt in "$@"; do
+  case "$opt" in
+    --instalar)
+      osascript -e 'tell application id "local.kindle-send" to quit' >/dev/null 2>&1 || true
+      sleep 1
+      rm -rf "/Applications/Kindle 4 All.app"
+      ditto "$app" "/Applications/Kindle 4 All.app"
+      echo "Instalada: /Applications/Kindle 4 All.app"
+      ;;
+    --dmg)
+      stage="build/dmg"
+      rm -rf "$stage" build/Kindle-4-All.dmg
+      mkdir -p "$stage"
+      ditto "$app" "$stage/Kindle 4 All.app"
+      ln -s /Applications "$stage/Aplicaciones"
+      cp app/LEEME.txt "$stage/Léeme primero.txt"
+      hdiutil create -volname "Kindle 4 All" -srcfolder "$stage" -ov -format UDZO build/Kindle-4-All.dmg >/dev/null
+      rm -rf "$stage"
+      # Huella que verifica instalar.sh antes de instalar.
+      (cd build && shasum -a 256 Kindle-4-All.dmg >Kindle-4-All.dmg.sha256)
+      echo "Instalador: $PWD/build/Kindle-4-All.dmg ($(du -h build/Kindle-4-All.dmg | cut -f1))"
+      ;;
+  esac
+done

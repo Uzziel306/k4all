@@ -1,0 +1,88 @@
+#!/bin/bash
+# Copia dentro de una app el antivirus (clamscan, freshclam) y aft-mtp-cli con
+# todas sus librerías que no son de macOS, para que funcionen en Macs sin
+# Homebrew. Reescribe las rutas de cada librería para que apunten a
+# Contents/Resources/lib y vuelve a firmar (firma provisional). También copia
+# sus licencias. Uso: empacar-herramientas <ruta de la .app>
+set -euo pipefail
+
+app="$1"
+bin="$app/Contents/Resources/bin"
+lib="$app/Contents/Resources/lib"
+licenses="$app/Contents/Resources/licencias"
+mkdir -p "$bin" "$lib" "$licenses"
+
+# Dependencias de un Mach-O que no son del sistema, ya resueltas a ruta real.
+# @rpath se busca en los LC_RPATH del propio archivo (con @loader_path expandido).
+deps_of() {
+  local file="$1" dir dep rp found
+  dir="$(dirname "$(readlink -f "$file")")"
+  otool -L "$file" | tail -n +2 | awk '{print $1}' | while IFS= read -r dep; do
+    case "$dep" in
+      /usr/lib/* | /System/*) continue ;;
+      @rpath/*)
+        found=""
+        for rp in $(otool -l "$file" | awk '/LC_RPATH/ { getline; getline; print $2 }'); do
+          rp="${rp/@loader_path/$dir}"
+          rp="${rp/@executable_path/$dir}"
+          if [ -e "$rp/${dep#@rpath/}" ]; then
+            found="$(readlink -f "$rp/${dep#@rpath/}")"
+            break
+          fi
+        done
+        [ -n "$found" ] || found="$(readlink -f "$dir/${dep#@rpath/}" 2>/dev/null || true)"
+        [ -n "$found" ] || { echo "empacar: no encuentro $dep de $file" >&2; exit 1; }
+        printf '%s\t%s\n' "$dep" "$found"
+        ;;
+      @loader_path/*) printf '%s\t%s\n' "$dep" "$(readlink -f "$dir/${dep#@loader_path/}")" ;;
+      *) printf '%s\t%s\n' "$dep" "$(readlink -f "$dep")" ;;
+    esac
+  done
+}
+
+# Copia una librería (y las suyas, recursivo) a lib/ con nombre estable.
+copy_lib() {
+  local real="$1" name="$2" dep found base
+  [ -e "$lib/$name" ] && return 0
+  cp "$real" "$lib/$name"
+  chmod u+w "$lib/$name"
+  install_name_tool -id "@loader_path/$name" "$lib/$name" 2>/dev/null
+  deps_of "$real" | while IFS="$(printf '\t')" read -r dep found; do
+    base="$(basename "$dep")"
+    copy_lib "$found" "$base"
+    install_name_tool -change "$dep" "@loader_path/$base" "$lib/$name" 2>/dev/null
+  done
+}
+
+copy_bin() {
+  local tool="$1" real dep found base
+  real="$(readlink -f "$(command -v "$tool")")"
+  cp "$real" "$bin/$tool"
+  chmod u+w "$bin/$tool"
+  deps_of "$real" | while IFS="$(printf '\t')" read -r dep found; do
+    base="$(basename "$dep")"
+    copy_lib "$found" "$base"
+    install_name_tool -change "$dep" "@executable_path/../lib/$base" "$bin/$tool" 2>/dev/null
+  done
+  # Sin rutas de búsqueda hacia Homebrew: todo se resuelve dentro de la app.
+  for rp in $(otool -l "$bin/$tool" | awk '/LC_RPATH/ { getline; getline; print $2 }'); do
+    install_name_tool -delete_rpath "$rp" "$bin/$tool" 2>/dev/null || true
+  done
+}
+
+for tool in clamscan freshclam aft-mtp-cli; do
+  copy_bin "$tool"
+done
+
+# Comprobación: ninguna referencia fuera de la app o del sistema.
+bad="$(for f in "$bin"/* "$lib"/*; do otool -L "$f" | tail -n +2 | awk '{print $1}'; done |
+  grep -vE '^(/usr/lib|/System|@executable_path/\.\./lib/|@loader_path/)' || true)"
+[ -z "$bad" ] || { echo "empacar: quedaron rutas externas:" >&2; echo "$bad" >&2; exit 1; }
+
+# install_name_tool invalida la firma; en Apple Silicon sin firma no corre.
+codesign --force --sign - "$lib"/* "$bin"/* >/dev/null 2>&1
+
+cp "$(brew --prefix clamav)/COPYING.txt" "$licenses/ClamAV.txt"
+cp "$(brew --prefix android-file-transfer-linux)/LICENSE" "$licenses/android-file-transfer-linux.txt"
+cp app/lector/foliate/LICENSE "$licenses/foliate-js.txt"
+echo "Herramientas empacadas: $(ls "$bin" | tr '\n' ' ')($(du -sh "$app/Contents/Resources/lib" | cut -f1) de librerías)"
