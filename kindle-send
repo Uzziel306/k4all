@@ -19,6 +19,8 @@
 #   kindle-send requisitos              qué falta para funcionar (para la app)
 #   kindle-send firmas                  descarga o actualiza las firmas del antivirus
 #   kindle-send instalar-calibre        baja Calibre oficial, verifica su firma e instala
+#   kindle-send ultima-version          versión publicada más reciente y sus notas
+#   kindle-send actualizar              baja la versión nueva y reemplaza la app
 #   kindle-send conectado               indica si hay un Kindle por USB y cuál
 #   kindle-send kindles                 lista los Kindle conocidos
 #   kindle-send nombre [texto]          muestra o cambia el nombre del conectado
@@ -87,6 +89,8 @@ if ! command -v ebook-convert >/dev/null; then
   fi
 fi
 CALIBRE_TEAM=NTY7FVCEKP # Kovid Goyal, autor de Calibre
+RELEASES="https://github.com/Uzziel306/k4all/releases/latest/download"
+RELEASES_API="https://api.github.com/repos/Uzziel306/k4all/releases/latest"
 
 CACHE="${KINDLE_SEND_CACHE:-$HOME/Library/Caches/kindle-send}"
 CONFIG="${KINDLE_SEND_CONFIG:-$HOME/.config/kindle-send}"
@@ -999,6 +1003,66 @@ case "${1:-}" in
     rm -rf "$mnt" "$dmg" "$dest/calibre.app"
     mv "$dest/calibre.app.nuevo" "$dest/calibre.app"
     echo "Calibre $(defaults read "$dest/calibre.app/Contents/Info" CFBundleShortVersionString 2>/dev/null) instalado en $dest."
+    exit 0
+    ;;
+  ultima-version)
+    # Primer renglón: la versión (sin la v); después, las notas del release.
+    json="$(mktemp)"
+    curl -fsSL -m 15 -H "Accept: application/vnd.github+json" "$RELEASES_API" -o "$json" || {
+      rm -f "$json"
+      die "no pude consultar si hay versión nueva"
+    }
+    plutil -extract tag_name raw -o - "$json" | sed 's/^v//'
+    plutil -extract body raw -o - "$json" 2>/dev/null || true
+    rm -f "$json"
+    exit 0
+    ;;
+  actualizar)
+    # Solo dentro de la app: baja el .dmg más reciente, verifica su huella,
+    # deja la app nueva junto a la actual y un proceso aparte las cambia en
+    # cuanto la app se cierra (la app se cierra sola al terminar esto) y la
+    # vuelve a abrir. Los datos viven fuera de la app y no se tocan.
+    app_dir="$(cd "$here/../.." && pwd)"
+    case "$app_dir" in
+      *.app) ;;
+      *) die "solo se puede actualizar desde la app" ;;
+    esac
+    case "$app_dir" in
+      */AppTranslocation/*) die "mueve la app a Aplicaciones con Finder para poder actualizarla" ;;
+    esac
+    [ -w "$(dirname "$app_dir")" ] || die "no tengo permiso para escribir en $(dirname "$app_dir")"
+    work="$(mktemp -d)"
+    echo "Descargando la versión nueva..."
+    curl -fsSL -m 300 -o "$work/k4all.dmg" "$RELEASES/Kindle-4-All.dmg" &&
+      curl -fsSL -m 30 -o "$work/k4all.dmg.sha256" "$RELEASES/Kindle-4-All.dmg.sha256" || {
+      rm -rf "$work"
+      die "no pude descargar la versión nueva"
+    }
+    echo "Verificando que no esté alterada..."
+    if [ "$(awk '{print $1}' "$work/k4all.dmg.sha256")" != "$(shasum -a 256 "$work/k4all.dmg" | awk '{print $1}')" ]; then
+      rm -rf "$work"
+      die "la huella SHA-256 no coincide; no se actualizó"
+    fi
+    mkdir -p "$work/vol"
+    hdiutil attach -nobrowse -readonly -mountpoint "$work/vol" "$work/k4all.dmg" >/dev/null 2>&1 || {
+      rm -rf "$work"
+      die "la descarga está dañada"
+    }
+    new="$app_dir.nuevo"
+    rm -rf "$new"
+    ditto "$work/vol/Kindle 4 All.app" "$new"
+    hdiutil detach "$work/vol" >/dev/null 2>&1 || true
+    rm -rf "$work"
+    xattr -dr com.apple.quarantine "$new" 2>/dev/null || true
+    echo "Versión $(defaults read "$new/Contents/Info" CFBundleShortVersionString 2>/dev/null) lista; reiniciando la app..."
+    # Proceso aparte: espera a que la app (padre de este script) se cierre,
+    # cambia la app y la abre de nuevo.
+    app_pid="$PPID"
+    nohup /bin/bash -c '
+      while kill -0 "$1" 2>/dev/null; do sleep 0.5; done
+      rm -rf "$2.vieja" && mv "$2" "$2.vieja" && mv "$3" "$2" && rm -rf "$2.vieja"
+      open "$2"
+    ' _ "$app_pid" "$app_dir" "$new" >/dev/null 2>&1 &
     exit 0
     ;;
   carpeta)

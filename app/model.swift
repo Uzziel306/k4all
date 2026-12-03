@@ -206,6 +206,14 @@ final class Model: ObservableObject {
     @Published var calibrePath = ""  // dónde se encontró Calibre
     var ready: Bool { ["calibre", "antivirus", "mtp"].allSatisfy { requirements[$0] == "ok" } }
 
+    // Actualizaciones: versión nueva publicada (y sus notas) y si se está instalando.
+    @Published var update: (version: String, notes: String)?
+    @Published var updating = false
+    private var lastUpdateCheck: Date?
+    static var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
     private var lastSignature: String?
     private var triedPending: Set<String> = []
     private var ticking = false
@@ -298,6 +306,11 @@ final class Model: ObservableObject {
         guard !ticking else { return }
         ticking = true
         defer { ticking = false }
+        // Versión nueva: al abrir y luego cada 6 horas.
+        if lastUpdateCheck.map({ Date().timeIntervalSince($0) > 6 * 3600 }) ?? true {
+            lastUpdateCheck = Date()
+            Task { await checkForUpdate(manual: false) }
+        }
         // Mientras falte algo (por ejemplo, Calibre), se revisa en cada vuelta.
         if !ready, !downloadingSignatures, !installingCalibre { await checkRequirements() }
         await checkKindle()
@@ -471,6 +484,49 @@ final class Model: ObservableObject {
         _ = await run(["instalar-calibre"])
         installingCalibre = false
         await checkRequirements()
+    }
+
+    /// Pregunta a GitHub por la versión publicada más reciente.
+    func checkForUpdate(manual: Bool) async {
+        let result = await Engine.run(["ultima-version"])
+        guard result.status == 0, let latest = result.lines.first?.trimmingCharacters(in: .whitespaces),
+            !latest.isEmpty
+        else {
+            if manual { fail("No pude revisar si hay versión nueva; revisa tu conexión.") }
+            return
+        }
+        if Self.isNewer(latest, than: Self.currentVersion) {
+            update = (latest, result.lines.dropFirst().joined(separator: "\n"))
+        } else {
+            update = nil
+            if manual {
+                status = "Tienes la versión más reciente (\(Self.currentVersion))."
+                statusIsError = false
+            }
+        }
+    }
+
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = a.split(separator: ".").map { Int($0) ?? 0 }
+        let y = b.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0
+            let r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+
+    /// Baja la versión nueva, la verifica y reinicia la app ya actualizada.
+    func installUpdate() async {
+        guard !busy, !updating else { return }
+        updating = true
+        let code = await run(["actualizar"])
+        if code == 0 {
+            NSApp.terminate(nil)
+        } else {
+            updating = false
+        }
     }
 
     func review() async {

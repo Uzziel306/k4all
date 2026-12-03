@@ -75,6 +75,11 @@ struct KindleSendApp: App {
             RootView(model: model).onAppear { model.start() }
         }
         .defaultSize(width: 1180, height: 760)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Buscar actualizaciones…") { Task { await model.checkForUpdate(manual: true) } }
+            }
+        }
         WindowGroup("Lector", id: "lector", for: String.self) { $path in
             ReaderWindow(path: path ?? "")
         }
@@ -89,6 +94,9 @@ func snapshot(to output: String, demo: Bool, history: Bool) async {
     let model = Model()
     await model.loadOnce()
     if demo { model.loadDemoPlan() }
+    if arguments.contains("--actualizacion") {
+        model.update = ("1.0.4", "Ejemplo de notas.")
+    }
     if arguments.contains("--leyendo") {
         model.kindleBooks = []
         model.activity = Model.readingKindle
@@ -115,7 +123,7 @@ func snapshot(to output: String, demo: Bool, history: Bool) async {
     )
 }
 
-// KindleSend --snapshot salida.png [--demo] [--historial] [--asistente] [--leyendo]
+// KindleSend --snapshot salida.png [--demo] [--historial] [--asistente] [--leyendo] [--actualizacion]
 let arguments = CommandLine.arguments
 if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count {
     Task { @MainActor in

@@ -284,6 +284,11 @@ struct RootView: View {
                 renaming = true
             }
             Divider()
+            if model.update != nil {
+                UpdateBanner(model: model)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider()
+            }
             panes
             PlanBar(model: model)
         }
@@ -299,6 +304,7 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.3), value: model.ready)
+        .animation(.spring(response: 0.35, dampingFraction: 0.85), value: model.update?.version)
         .task {
             // `--leer <archivo>` al abrir la app: abre ese libro en el lector.
             if animated, let path = launchArgument(after: "--leer") { openWindow(id: "lector", value: path) }
@@ -333,6 +339,52 @@ struct RootView: View {
                 }
             }
             .clipped()
+        }
+    }
+}
+
+/// Aviso de versión nueva: un clic la baja, la verifica y reinicia la app.
+struct UpdateBanner: View {
+    @ObservedObject var model: Model
+    @State private var showNotes = false
+
+    var body: some View {
+        if let update = model.update {
+            HStack(spacing: 10) {
+                Image(systemName: model.updating ? "arrow.triangle.2.circlepath" : "arrow.down.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(Palette.kindle)
+                    .symbolEffect(.pulse, isActive: model.updating)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Kindle 4 All \(update.version) disponible").font(.headline)
+                    Text(model.updating ? model.status : "Tienes la \(Model.currentVersion). Se actualiza en un momento y conserva tus datos.")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if !update.notes.isEmpty, !model.updating {
+                    Button("Qué cambió") { showNotes.toggle() }
+                        .buttonStyle(.link)
+                        .popover(isPresented: $showNotes, arrowEdge: .bottom) {
+                            ScrollView {
+                                Text(update.notes).frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                            }
+                            .frame(width: 360, height: 180)
+                        }
+                }
+                Spacer()
+                if model.updating {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("Más tarde") { withAnimation { model.update = nil } }.buttonStyle(.bordered)
+                    Button("Actualizar") { Task { await model.installUpdate() } }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Palette.kindle)
+                        .disabled(model.busy)
+                        .help(model.busy ? "Espera a que termine la tarea en curso" : "Baja, verifica y reinicia la app")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Palette.kindle.opacity(0.08))
         }
     }
 }
