@@ -291,6 +291,12 @@ final class Model: ObservableObject {
             Task { @MainActor in self?.readingTick += 1 }
         }
         Task {
+            // Solo para probar el actualizador: `--actualizar-ahora` actualiza al abrir.
+            if CommandLine.arguments.contains("--actualizar-ahora") {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await installUpdate()
+            }
+            reportUpdateResult()
             await checkRequirements()
             // La primera vez las firmas del antivirus se bajan solas.
             if requirements["antivirus"] == "sin-firmas" { await downloadSignatures() }
@@ -515,6 +521,18 @@ final class Model: ObservableObject {
             if l != r { return l > r }
         }
         return false
+    }
+
+    /// Si la última actualización falló al cambiar la app, lo dice al abrir.
+    private func reportUpdateResult() {
+        let log = NSHomeDirectory() + "/Library/Caches/kindle-send/actualizacion.log"
+        guard let text = try? String(contentsOfFile: log, encoding: .utf8),
+            let last = text.split(separator: "\n").last
+        else { return }
+        if last.contains("FALLO") {
+            fail("No pude completar la actualización; sigues en la \(Self.currentVersion). Vuelve a intentarlo desde el aviso.")
+        }
+        try? FileManager.default.removeItem(atPath: log)
     }
 
     /// Baja la versión nueva, la verifica y reinicia la app ya actualizada.

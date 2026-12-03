@@ -1,16 +1,17 @@
 #!/bin/bash
-# Compila "build/Kindle 4 All.app": la ventana (app/*.swift), el lector
+# Compila "build.noindex/Kindle 4 All.app": la ventana (app/*.swift), el lector
 # (app/lector: foliate-js y su página), el ícono (app/icono/AppIcon.icns, se
 # rehace con app/icono/generar.swift), el antivirus y aft-mtp-cli empacados
 # (empacar-herramientas) y una copia del script kindle-send. Hay que volver a
 # correrlo si cambia el script.
 #   --instalar  además la copia a /Applications (cierra la que esté abierta)
-#   --dmg       además arma build/Kindle-4-All.dmg (y su .sha256) para compartir
+#   --dmg       además arma build.noindex/Kindle-4-All.dmg (y su .sha256) para compartir
 set -euo pipefail
 cd "$(dirname "$0")"
 
-app="build/Kindle 4 All.app"
-rm -rf "$app" build/KindleSend.app
+out="build.noindex" # .noindex: Spotlight no la lista junto a la de Aplicaciones
+app="$out/Kindle 4 All.app"
+rm -rf "$app" build
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 swiftc -swift-version 5 -O -target "$(uname -m)-apple-macos14.0" \
   app/*.swift -o "$app/Contents/MacOS/KindleSend"
@@ -34,17 +35,17 @@ for opt in "$@"; do
       echo "Instalada: /Applications/Kindle 4 All.app"
       ;;
     --dmg)
-      stage="build/dmg"
-      rm -rf "$stage" build/Kindle-4-All.dmg
+      stage="$out/dmg"
+      rm -rf "$stage" "$out/Kindle-4-All.dmg"
       mkdir -p "$stage"
       ditto "$app" "$stage/Kindle 4 All.app"
       ln -s /Applications "$stage/Aplicaciones"
       cp app/LEEME.txt "$stage/Léeme primero.txt"
-      hdiutil create -volname "Kindle 4 All" -srcfolder "$stage" -ov -format UDZO build/Kindle-4-All.dmg >/dev/null
+      hdiutil create -volname "Kindle 4 All" -srcfolder "$stage" -ov -format UDZO "$out/Kindle-4-All.dmg" >/dev/null
       rm -rf "$stage"
       # Huella que verifica instalar.sh antes de instalar.
-      (cd build && shasum -a 256 Kindle-4-All.dmg >Kindle-4-All.dmg.sha256)
-      echo "Instalador: $PWD/build/Kindle-4-All.dmg ($(du -h build/Kindle-4-All.dmg | cut -f1))"
+      (cd "$out" && shasum -a 256 Kindle-4-All.dmg >Kindle-4-All.dmg.sha256)
+      echo "Instalador: $PWD/$out/Kindle-4-All.dmg ($(du -h "$out/Kindle-4-All.dmg" | cut -f1))"
       ;;
   esac
 done

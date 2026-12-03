@@ -89,7 +89,7 @@ if ! command -v ebook-convert >/dev/null; then
   fi
 fi
 CALIBRE_TEAM=NTY7FVCEKP # Kovid Goyal, autor de Calibre
-RELEASES="https://github.com/Uzziel306/k4all/releases/latest/download"
+RELEASES="${KINDLE_SEND_RELEASES:-https://github.com/Uzziel306/k4all/releases/latest/download}"
 RELEASES_API="https://api.github.com/repos/Uzziel306/k4all/releases/latest"
 
 CACHE="${KINDLE_SEND_CACHE:-$HOME/Library/Caches/kindle-send}"
@@ -1058,14 +1058,29 @@ case "${1:-}" in
     # Proceso aparte: espera a que la app (padre de este script) se cierre,
     # cambia la app y la abre de nuevo.
     app_pid="$PPID"
+    # Si el cambio falla, se deja la app como estaba, se borra la nueva y el
+    # motivo queda en actualizacion.log para que la app lo muestre.
     nohup /bin/bash -c '
+      exec >>"$4" 2>&1
+      echo "$(date "+%F %T") esperando a que se cierre la app ($1)"
       while kill -0 "$1" 2>/dev/null; do sleep 0.5; done
-      rm -rf "$2.vieja" && mv "$2" "$2.vieja" && mv "$3" "$2" && rm -rf "$2.vieja"
+      if rm -rf "$2.vieja" && mv "$2" "$2.vieja"; then
+        if mv "$3" "$2"; then
+          rm -rf "$2.vieja"
+          echo "$(date "+%F %T") actualizada"
+        else
+          mv "$2.vieja" "$2"
+          echo "$(date "+%F %T") FALLO al poner la versión nueva"
+        fi
+      else
+        echo "$(date "+%F %T") FALLO al apartar la versión actual"
+      fi
+      rm -rf "$3"
       # Para que el Dock y Finder tomen el ícono nuevo.
       touch "$2"
       /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$2" >/dev/null 2>&1 || true
       open "$2"
-    ' _ "$app_pid" "$app_dir" "$new" >/dev/null 2>&1 &
+    ' _ "$app_pid" "$app_dir" "$new" "$CACHE/actualizacion.log" >/dev/null 2>&1 &
     exit 0
     ;;
   carpeta)

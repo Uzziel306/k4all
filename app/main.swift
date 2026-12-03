@@ -63,6 +63,12 @@ enum Engine {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    // Al abrir no se restauran ventanas de la sesión anterior (por ejemplo,
+    // varios lectores): la app arranca siempre con su ventana principal.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        UserDefaults.standard.set(false, forKey: "NSQuitAlwaysKeepsWindows")
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 

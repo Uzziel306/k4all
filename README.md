@@ -34,9 +34,9 @@ También puedes bajar `Kindle-4-All.dmg` de [Releases](https://github.com/Uzziel
 Necesitas Xcode Command Line Tools y, solo para compilar, Homebrew con `clamav` y `android-file-transfer-linux`:
 
 ```bash
-./build-app             # build/Kindle 4 All.app
+./build-app             # build.noindex/Kindle 4 All.app
 ./build-app --instalar  # y la copia a /Applications
-./build-app --dmg       # y arma build/Kindle-4-All.dmg con su .sha256
+./build-app --dmg       # y arma build.noindex/Kindle-4-All.dmg con su .sha256
 ```
 
 `kindle-send` es el script que hace todo el trabajo (revisar, convertir, enviar, respaldar); la app en `app/` solo lo muestra y lo dispara. `./kindle-send --help` lista sus comandos.
