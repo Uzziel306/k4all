@@ -786,7 +786,9 @@ struct KindlePane: View {
     }
 
     @ViewBuilder private var content: some View {
-        if model.kindleBooks.isEmpty && incoming.isEmpty {
+        if model.readingKindle && model.kindleBooks.isEmpty {
+            KindleLoading(step: model.status, firstTime: true)
+        } else if model.kindleBooks.isEmpty && incoming.isEmpty {
             EmptyState(
                 icon: model.kindleConnected ? "tray" : "cable.connector",
                 title: model.kindleConnected ? "Este Kindle no tiene libros tuyos" : "Conecta tu Kindle",
@@ -795,6 +797,9 @@ struct KindlePane: View {
                     : "Por USB y desbloqueado. Mientras, puedes ir armando el plan.")
         } else {
             let stack = VStack(alignment: .leading, spacing: 0) {
+                if model.readingKindle {
+                    KindleLoading(step: model.status, firstTime: false)
+                }
                 SectionTitle(
                     icon: "person.crop.circle", title: "Tuyos", count: model.ownKindleBooks.count,
                     note: "los que mandaste; puedes quitarlos", color: Palette.kindle)
@@ -847,6 +852,58 @@ struct KindlePane: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 16)
             }
+        }
+    }
+}
+
+/// Lo que se ve mientras se lee el Kindle: el paso actual y que no lo desconecten.
+/// Sin libros en pantalla ocupa el panel; si ya hay, es una franja arriba.
+struct KindleLoading: View {
+    let step: String
+    let firstTime: Bool
+    @State private var pulse = false
+
+    private var stepText: String {
+        let s = step.trimmingCharacters(in: .whitespaces)
+        return s.isEmpty || s.hasPrefix("Kindle:") ? "Conectando con el Kindle…" : s
+    }
+
+    var body: some View {
+        if firstTime {
+            VStack(spacing: 14) {
+                ZStack {
+                    Circle().fill(Palette.kindle.opacity(0.12)).frame(width: 96, height: 96)
+                        .scaleEffect(pulse ? 1.12 : 0.92)
+                    Image(systemName: "book.closed.fill").font(.system(size: 38)).foregroundStyle(Palette.kindle)
+                }
+                .onAppear {
+                    withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) { pulse = true }
+                }
+                Text("Leyendo tu Kindle").font(.title3.weight(.semibold))
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(stepText).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .animation(.easeInOut(duration: 0.2), value: stepText)
+                }
+                Text("La primera vez puede tardar un poco: se leen las portadas de tus libros.\nNo desconectes el Kindle.")
+                    .font(.caption).foregroundStyle(.tertiary).multilineTextAlignment(.center)
+            }
+            .padding(30)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(stepText).font(.callout).lineLimit(1)
+                Spacer()
+                Text("No desconectes el Kindle").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(Palette.kindle.opacity(0.1), in: RoundedRectangle(cornerRadius: 9))
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .transition(.move(edge: .top).combined(with: .opacity))
         }
     }
 }

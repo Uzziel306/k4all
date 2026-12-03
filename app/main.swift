@@ -89,6 +89,11 @@ func snapshot(to output: String, demo: Bool, history: Bool) async {
     let model = Model()
     await model.loadOnce()
     if demo { model.loadDemoPlan() }
+    if arguments.contains("--leyendo") {
+        model.kindleBooks = []
+        model.activity = Model.readingKindle
+        model.status = "Leyendo datos de tus libros (3 de 7): Homo Deus Yuval Noah Harari..."
+    }
     if arguments.contains("--asistente") {
         model.requirements = ["calibre": "falta", "antivirus": "sin-firmas", "mtp": "ok"]
         model.downloadingSignatures = true
@@ -110,7 +115,7 @@ func snapshot(to output: String, demo: Bool, history: Bool) async {
     )
 }
 
-// KindleSend --snapshot salida.png [--demo] [--historial] [--asistente]
+// KindleSend --snapshot salida.png [--demo] [--historial] [--asistente] [--leyendo]
 let arguments = CommandLine.arguments
 if let index = arguments.firstIndex(of: "--snapshot"), index + 1 < arguments.count {
     Task { @MainActor in

@@ -214,6 +214,7 @@ fetch_amazon_covers() {
     want=1
   done
   if [ "$want" -eq 1 ]; then
+    echo "Leyendo portadas de tus libros de Amazon..." >&2
     aft-mtp-cli -d Kindle -b -f "$cmds" >/dev/null 2>&1 || true
   fi
   rm -f "$cmds"
@@ -244,12 +245,17 @@ fetch_own_meta() {
     want=1
   done <"$(listing_file "$id")"
   if [ "$want" -eq 1 ] && [ -z "$vol" ]; then
+    echo "Copiando tus libros del Kindle para leer sus portadas (solo la primera vez)..." >&2
     aft-mtp-cli -d Kindle -b -f "$cmds" >/dev/null 2>&1 || true
   fi
+  local total i=0
+  total="$(find "$tmp" -type f ! -name cmds | wc -l | tr -d ' ')"
   for f in "$tmp"/*; do
     [ -f "$f" ] && [ "$f" != "$cmds" ] || continue
     stem="$(basename "$f")"
     stem="${stem%.*}"
+    i=$((i + 1))
+    echo "Leyendo datos de tus libros ($i de $total): $(printf '%s' "$stem" | tr '_' ' ')..." >&2
     out="$(ebook-meta "$f" --get-cover "$tmp/portada.jpg" 2>/dev/null || true)"
     {
       printf '%s\n' "$out" | sed -n 's/^Title *: *//p' | sed -n 1p
@@ -272,11 +278,13 @@ read_kindle() {
   local id="$1" vol log="$CACHE/lectura.log" cmds
   vol="$(kindle_volume || true)"
   if [ -n "$vol" ]; then
+    echo "Leyendo el contenido del Kindle..." >&2
     volume_listing "$vol" | save_listing "$id"
     fetch_amazon_covers "$id" "$vol" ""
     fetch_own_meta "$id" "$vol"
     return 0
   fi
+  echo "Leyendo el contenido del Kindle..." >&2
   cmds="$(mktemp "$CACHE/cmds.XXXXXX")"
   printf 'cd documents\nlsext-r\ncd ..\ncd system\ncd thumbnails\nlsext\n' >"$cmds"
   aft-mtp-cli -d Kindle -b -f "$cmds" >"$log.tmp" 2>&1 || true

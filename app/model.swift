@@ -214,6 +214,9 @@ final class Model: ObservableObject {
     // MARK: Consultas
 
     var busy: Bool { applying || activity != nil }
+    static let readingKindle = "Leyendo el Kindle…"
+    /// Se está leyendo el Kindle recién conectado (contenido, portadas, autocuración).
+    var readingKindle: Bool { activity == Self.readingKindle }
     var hasPending: Bool { books.contains { $0.verdict == "pendiente" } }
     var ownKindleBooks: [KindleBook] { kindleBooks.filter { !$0.fromAmazon } }
     var amazonBooks: [KindleBook] { kindleBooks.filter { $0.fromAmazon && !$0.isDictionary } }
@@ -318,7 +321,8 @@ final class Model: ObservableObject {
         if connected {
             kindleName = name
             kindleSelection.removeAll()
-            activity = "Leyendo el Kindle…"
+            status = ""
+            activity = Self.readingKindle
             _ = await run(["sanar"])
             activity = nil
         }
