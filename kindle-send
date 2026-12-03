@@ -975,10 +975,17 @@ case "${1:-}" in
       case " ${known[*]-} " in *" $src "*) continue ;; esac
       known+=("$src")
     done
-    [ ${#known[@]} -gt 0 ] || {
+    # Sin libros conocidos (instalación nueva) no hay nada que sanar, pero el
+    # Kindle se lee igual: es lo que la app muestra al conectarlo.
+    if [ ${#known[@]} -eq 0 ]; then
+      id="$(kindle_serial)"
+      [ -n "$id" ] || die "conecta el Kindle"
+      kindle_register "$id"
+      mkdir -p "$CACHE"
+      read_kindle "$id" || die "no pude leer el Kindle; desbloquéalo y vuelve a conectarlo"
       echo "Nada que sanar en este Kindle."
       exit 0
-    }
+    fi
     set -- "${known[@]}"
     ;;
   contenido)
