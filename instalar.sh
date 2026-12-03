@@ -38,7 +38,7 @@ actual="$(shasum -a 256 "$work/Kindle-4-All.dmg" | awk '{print $1}')"
 [ -n "$expected" ] && [ "$expected" = "$actual" ] || fail "la huella SHA-256 no coincide; no se instaló nada."
 
 mkdir -p "$mnt"
-hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$work/Kindle-4-All.dmg" >/dev/null || fail "el instalador está dañado."
+hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$work/Kindle-4-All.dmg" >/dev/null 2>&1 || fail "el instalador está dañado."
 
 dest=/Applications
 [ -w "$dest" ] || dest="$HOME/Applications"
