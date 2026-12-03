@@ -89,6 +89,7 @@ if ! command -v ebook-convert >/dev/null; then
   fi
 fi
 CALIBRE_TEAM=NTY7FVCEKP # Kovid Goyal, autor de Calibre
+FORMAT_VERSION=1 # sube cuando cambia formato.py, para rehacer conversiones
 RELEASES="${KINDLE_SEND_RELEASES:-https://github.com/Uzziel306/k4all/releases/latest/download}"
 RELEASES_API="https://api.github.com/repos/Uzziel306/k4all/releases/latest"
 
@@ -968,10 +969,19 @@ book_meta() {
 # Deja en la caché el archivo listo para el Kindle e imprime su ruta. El
 # formato es azw3 (todos los modelos actuales) o mobi (Kindle 1, 2 y DX).
 prepare() {
-  local src="$1" key="$2" fmt="${3:-azw3}" dir="$CACHE/$2" ext meta title author name f tmp cover
+  local src="$1" key="$2" fmt="${3:-azw3}" dir="$CACHE/$2" ext meta title author name f tmp cover input
   if [ "$fmt" = mobi ]; then
     dir="$CACHE/$key-mobi"
   fi
+  # Una conversión de antes del arreglo de formato se rehace (y la
+  # autocuración reemplaza la copia del Kindle).
+  case "$src" in
+    *.epub | *.EPUB)
+      if [ -d "$dir" ] && [ ! -e "$dir/.formato-$FORMAT_VERSION" ]; then
+        rm -rf "$dir"
+      fi
+      ;;
+  esac
   for f in "$dir"/*; do
     if [ -e "$f" ]; then
       printf '%s\n' "$f"
@@ -1003,7 +1013,19 @@ prepare() {
       else
         set --
       fi
-      if ! ebook-convert "$src" "$tmp" "$@" >"$dir.log" 2>&1; then
+      # Estructura de capítulos (formato.py, dentro de Calibre): encabezados
+      # como títulos y en página nueva. Si falla, se convierte el original.
+      input="$src"
+      if [ "$(printf '%s' "${src##*.}" | tr '[:upper:]' '[:lower:]')" = epub ] && [ -f "$here/formato.py" ] &&
+        command -v calibre-debug >/dev/null &&
+        calibre-debug "$here/formato.py" "$src" "$CACHE/$key.formato.epub" >"$dir.formato.log" 2>&1; then
+        input="$CACHE/$key.formato.epub"
+      fi
+      # Salto de página antes de cada título, salvo el que sigue justo a un
+      # encabezado de capítulo (si no, "CAPÍTULO 1" quedaría solo en su página).
+      if ! ebook-convert "$input" "$tmp" "$@" \
+        --page-breaks-before "//*[(name()='h1' or name()='h2') and not(preceding-sibling::*[1][contains(@class, 'k4all-capitulo')])]" \
+        >"$dir.log" 2>&1; then
         rm -f "$tmp" "$cover"
         die "falló la conversión de $src (ver $dir.log)"
       fi
@@ -1017,6 +1039,7 @@ prepare() {
       fi
       mkdir -p "$dir"
       mv "$tmp" "$dir/$name.$ext"
+      touch "$dir/.formato-$FORMAT_VERSION"
       ;;
   esac
   printf '%s\n' "$dir/$name.$ext"
@@ -1522,11 +1545,14 @@ while [ "$i" -lt "${#srcs[@]}" ]; do
   key="${shas[$i]:0:16}"
   if [ "$mode" = sanar ]; then
     there="$(on_kindle "$target" "$(book_stem "${srcs[$i]}" "$key")")"
-    if [ -n "$there" ]; then
+    if [ -n "$there" ] && [ "$(verdict_of "${shas[$i]}")" = aprobado ]; then
       name="$(printf '%s' "$there" | cut -f1)"
-      ready="$CACHE/$key/$name"
-      [ "${name##*.}" = mobi ] && ready="$CACHE/$key-mobi/$name"
-      if [ -f "$ready" ] && [ "$(stat -f %z "$ready")" != "$(printf '%s' "$there" | cut -f2)" ]; then
+      fmt=azw3
+      [ "${name##*.}" = mobi ] && fmt=mobi
+      # La versión actual (se convierte si hace falta, por ejemplo tras un
+      # arreglo de formato); si en el Kindle hay otra, se reemplaza.
+      ready="$(prepare "${srcs[$i]}" "$key" "$fmt")"
+      if [ "$(basename "$ready")" = "$name" ] && [ "$(stat -f %z "$ready")" != "$(printf '%s' "$there" | cut -f2)" ]; then
         todo+=("$i")
       fi
     fi

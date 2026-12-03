@@ -27,6 +27,7 @@ También puedes bajar `Kindle-4-All.dmg` de [Releases](https://github.com/Uzziel
 - **Traer a tu carpeta** los libros que están en el Kindle y no en tu Mac (por ejemplo, pasados desde otra Mac): se copian a una cuarentena, pasan el doble chequeo, se convierten a EPUB, se revisan otra vez y solo entonces entran a tu carpeta.
 - **Respaldo antes de quitar:** el libro y su página y notas quedan en la Mac, con historial y botón para restaurar.
 - **Portadas que sí se ven:** los libros se envían como documento personal y con su portada.
+- **Capítulos en su página:** al convertir, los encabezados de capítulo que el EPUB trae como texto común ("CAPÍTULO 3") pasan a ser títulos y empiezan página nueva; si el EPUB se partió entre el encabezado y su nombre, se juntan. El texto no cambia.
 - **Lector integrado** para EPUB, AZW3, MOBI, FB2, CBZ y PDF, que recuerda dónde ibas.
 - Lo comprado en Amazon se muestra como solo lectura (viene cifrado para tu cuenta).
 

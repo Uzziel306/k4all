@@ -19,6 +19,7 @@ cp app/Info.plist "$app/Contents/Info.plist"
 cp kindle-send "$app/Contents/Resources/kindle-send"
 cp app/icono/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 ditto app/lector "$app/Contents/Resources/lector"
+cp formato.py "$app/Contents/Resources/formato.py"
 ./empacar-herramientas "$app"
 # Certificado con que ClamAV 1.5 verifica la firma de sus bases.
 ditto "$(brew --prefix)/etc/clamav/certs" "$app/Contents/Resources/clamav-certs"
