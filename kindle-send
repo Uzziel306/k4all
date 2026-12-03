@@ -230,6 +230,8 @@ fetch_amazon_covers() {
 # $CACHE/kindle-meta/<nombre sin extensión>.meta y .jpg; solo se hace una vez.
 fetch_own_meta() {
   local id="$1" vol="$2" dir="$CACHE/kindle-meta" tmp name stem f cmds want=0 out
+  # Sin Calibre no se pueden leer; se hace cuando esté (no se guardan fichas vacías).
+  command -v ebook-meta >/dev/null || return 0
   mkdir -p "$dir"
   tmp="$(mktemp -d "$CACHE/copia.XXXXXX")"
   cmds="$tmp/cmds"
@@ -261,6 +263,7 @@ fetch_own_meta() {
     i=$((i + 1))
     echo "Leyendo datos de tus libros ($i de $total): $(printf '%s' "$stem" | tr '_' ' ')..." >&2
     out="$(ebook-meta "$f" --get-cover "$tmp/portada.jpg" 2>/dev/null || true)"
+    printf '%s\n' "$out" | grep '^Title' >/dev/null || continue
     {
       printf '%s\n' "$out" | sed -n 's/^Title *: *//p' | sed -n 1p
       printf '%s\n' "$out" | sed -n 's/^Author(s) *: *//p' | sed -n 1p | sed 's/ *\[.*$//'
@@ -1105,6 +1108,18 @@ case "${1:-}" in
     # Se revisan todos los libros conocidos (los que tienen veredicto); los
     # candidatos se eligen más abajo, con el contenido del Kindle a la vista.
     mode=sanar
+    # Primero se lee el Kindle, siempre: es lo que la app muestra al
+    # conectarlo, aunque todavía falte Calibre para sanar.
+    id="$(kindle_serial)"
+    [ -n "$id" ] || die "conecta el Kindle"
+    kindle_register "$id"
+    mkdir -p "$CACHE"
+    read_kindle "$id" || die "no pude leer el Kindle; desbloquéalo y vuelve a conectarlo"
+    kindle_read=1
+    if ! command -v ebook-convert >/dev/null; then
+      echo "Nada que sanar en este Kindle."
+      exit 0
+    fi
     known=()
     # Los libros de la carpeta actual y los revisados en otra parte que sigan
     # existiendo (sin repetir: un libro movido aparece una vez).
@@ -1118,14 +1133,7 @@ case "${1:-}" in
       case " ${known[*]-} " in *" $src "*) continue ;; esac
       known+=("$src")
     done
-    # Sin libros conocidos (instalación nueva) no hay nada que sanar, pero el
-    # Kindle se lee igual: es lo que la app muestra al conectarlo.
     if [ ${#known[@]} -eq 0 ]; then
-      id="$(kindle_serial)"
-      [ -n "$id" ] || die "conecta el Kindle"
-      kindle_register "$id"
-      mkdir -p "$CACHE"
-      read_kindle "$id" || die "no pude leer el Kindle; desbloquéalo y vuelve a conectarlo"
       echo "Nada que sanar en este Kindle."
       exit 0
     fi
@@ -1236,7 +1244,15 @@ if [ "$mode" = estado ] && [ "${1:-}" = --tsv ]; then
   shift
 fi
 
-for tool in ebook-convert ebook-meta aft-mtp-cli clamscan freshclam dig; do
+# Cada operación pide solo lo que usa: ver la carpeta y el Kindle no necesita
+# nada (sin Calibre los libros salen sin portada), revisar necesita el
+# antivirus, y enviar o sanar todo.
+case "$mode" in
+  estado) needed="" ;;
+  revisar) needed="clamscan freshclam dig" ;;
+  *) needed="ebook-convert ebook-meta aft-mtp-cli clamscan freshclam dig" ;;
+esac
+for tool in $needed; do
   command -v "$tool" >/dev/null ||
     die "falta $tool; abre Kindle 4 All para instalar lo que haga falta"
 done
@@ -1306,8 +1322,9 @@ if [ "$mode" = enviar ] || [ "$mode" = sanar ]; then
   [ -n "$target" ] || die "el Kindle se desconectó"
   kindle_register "$target"
   echo "Kindle: $(kindle_name "$target")"
-  # Lo que ya tiene se lee del propio Kindle, no de un registro local.
-  read_kindle "$target" || true
+  # Lo que ya tiene se lee del propio Kindle, no de un registro local (al
+  # sanar ya se leyó al principio).
+  [ "${kindle_read:-0}" -eq 1 ] || read_kindle "$target" || true
 elif [ "$mode" = estado ]; then
   target="$(kindle_serial)"
   if [ -n "$target" ]; then

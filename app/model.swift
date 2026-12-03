@@ -349,12 +349,19 @@ final class Model: ObservableObject {
         if connected {
             kindleName = name
             kindleSelection.removeAll()
-            status = ""
-            activity = Self.readingKindle
-            _ = await run(["sanar"])
-            activity = nil
+            await readKindle()
         }
         await refresh(autoReview: false)
+    }
+
+    /// Lee el Kindle conectado (contenido, portadas) y reemplaza lo que tenga
+    /// en versión vieja, mostrando el avance en su panel.
+    func readKindle() async {
+        guard kindleConnected, activity == nil, !applying else { return }
+        status = ""
+        activity = Self.readingKindle
+        _ = await run(["sanar"])
+        activity = nil
     }
 
     func loadFolder() async {
@@ -490,6 +497,17 @@ final class Model: ObservableObject {
     }
 
     func checkRequirements() async {
+        let wasReady = ready
+        defer {
+            // Recién quedó todo listo (por ejemplo, se instaló Calibre): se relee
+            // para traer portadas y revisar lo pendiente con el antivirus.
+            if !wasReady, ready, !requirements.isEmpty {
+                Task {
+                    await readKindle()
+                    await refresh(autoReview: true, announce: true)
+                }
+            }
+        }
         var found: [String: String] = [:]
         for line in await Engine.run(["requisitos"]).lines {
             let f = line.split(separator: "\t").map(String.init)
