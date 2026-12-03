@@ -42,22 +42,45 @@ func text(size: CGFloat) -> NSAttributedString {
     }
     return s
 }
-var size: CGFloat = 100
-let probe = text(size: 100).size()
-size = 100 * (plate.width * 0.80) / probe.width
-let label = text(size: size)
-let bounds = label.boundingRect(with: NSSize(width: 4000, height: 4000), options: [.usesLineFragmentOrigin, .usesDeviceMetrics])
-// Centrado óptico según el dibujo real de las letras, no la caja de la fuente.
-let origin = NSPoint(
-    x: plate.midX - bounds.width / 2 - bounds.minX,
-    y: plate.midY - bounds.height / 2 - bounds.minY + 35 * k)  // sube para centrar texto y raya juntos
-label.draw(at: origin)
+let label = text(size: 100 * (plate.width * 0.80) / text(size: 100).size().width)
+let gap = 44 * k  // entre el texto y la raya
+let barHeight = 26 * k
 
-// Raya naranja debajo, como la sonrisa de Amazon pero recta.
-let bar = NSBezierPath(roundedRect: NSRect(x: plate.midX - bounds.width * 0.32, y: origin.y + bounds.minY - 70 * k,
-    width: bounds.width * 0.64, height: 26 * k), xRadius: 13 * k, yRadius: 13 * k)
-amazonOrange.setFill()
-bar.fill()
+/// Dibuja texto y raya con el texto en `origin`.
+func drawLogo(at origin: NSPoint) {
+    label.draw(at: origin)
+    let textBox = label.boundingRect(with: NSSize(width: 4000, height: 4000), options: [.usesLineFragmentOrigin, .usesDeviceMetrics])
+    let width = textBox.width * 0.64
+    let bar = NSBezierPath(
+        roundedRect: NSRect(x: origin.x + textBox.midX - width / 2, y: origin.y + textBox.minY - gap - barHeight,
+            width: width, height: barHeight), xRadius: barHeight / 2, yRadius: barHeight / 2)
+    amazonOrange.setFill()
+    bar.fill()
+}
+
+/// Caja de los píxeles que de verdad se pintan (no la caja de la fuente, que
+/// trae aire arriba de las letras), para centrar a ojo humano.
+func inkBox(drawnAt origin: NSPoint) -> NSRect {
+    let probe = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: Int(side), pixelsHigh: Int(side), bitsPerSample: 8, samplesPerPixel: 4,
+        hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: probe)
+    drawLogo(at: origin)
+    NSGraphicsContext.restoreGraphicsState()
+    var minX = Int(side), minY = Int(side), maxX = -1, maxY = -1
+    for y in 0..<Int(side) {
+        for x in 0..<Int(side) where (probe.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.05 {
+            minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
+        }
+    }
+    // colorAt cuenta y desde arriba; NSRect desde abajo.
+    return NSRect(x: CGFloat(minX), y: side - CGFloat(maxY + 1), width: CGFloat(maxX - minX + 1), height: CGFloat(maxY - minY + 1))
+}
+
+let start = NSPoint(x: plate.minX, y: plate.minY + plate.height * 0.4)
+let ink = inkBox(drawnAt: start)
+drawLogo(at: NSPoint(x: start.x + plate.midX - ink.midX, y: start.y + plate.midY - ink.midY))
 
 NSGraphicsContext.restoreGraphicsState()
 try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: output))
